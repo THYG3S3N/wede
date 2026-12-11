@@ -179,6 +179,17 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
 
   type MobilePanel = 'files' | 'code' | 'terminal' | 'git' | 'settings'
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>('files')
+  const openFolderTerminal = useCallback((wsId: string, relPath: string) => {
+    if (role === 'viewer' || /[\x00-\x1f\x7f]/.test(relPath)) return
+    const ws = workspacesApi.workspaces.find((w) => w.id === wsId)
+    if (!ws || /[\x00-\x1f\x7f]/.test(ws.root)) return
+    const root = ws.root.replace(/\/+$/, '')
+    const absolute = `${root}/${relPath}`.replace(/\/+/g, '/')
+    const quoted = `'${absolute.replace(/'/g, `'\\''`)}'`
+    setTerminalMode((m) => (m === 'hidden' ? 'docked' : m))
+    if (isMobile) setMobilePanel('terminal')
+    terminalsApi.addTerminal(relPath.split('/').pop() || 'Terminal', `cd ${quoted}`)
+  }, [role, workspacesApi.workspaces, isMobile, terminalsApi])
   const [mobileMenu, setMobileMenu] = useState(false)
   const [termFullscreen, setTermFullscreen] = useState(false)
 
@@ -962,7 +973,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         <div className="flex-1 min-h-0 relative">
           {mobilePanel === 'files' && (
             <div className="h-full animate-fade-in">
-              <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
+              <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
             </div>
           )}
           {mobilePanel === 'code' && (
@@ -1204,7 +1215,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             <div style={{ width: sidebarWidth }} className="shrink-0 flex flex-col border-r border-border overflow-hidden bg-bg-secondary">
               {/* File explorer stays mounted (hidden when inactive) so its tree + expansion persist across tab switches. */}
               <div className={`flex-1 min-h-0 ${sidebarTab === 'files' ? 'flex flex-col' : 'hidden'}`}>
-                <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
+                <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
               </div>
               {sidebarTab === 'search' && <SearchPanel authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} readOnly={role === 'viewer'} onOpenFile={(entry, line) => {
                 // Search spans all roots; each result carries its own workspaceId,

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo, type ComponentType, type FormEvent, type MouseEvent } from 'react'
 import {
   ChevronRight, ChevronDown, File, Folder, FolderOpen,
-  FilePlus, FolderPlus, RefreshCw, Copy, Clipboard, Trash2, Pencil, FolderPlus as AddRoot, X as XIcon,
+  FilePlus, FolderPlus, RefreshCw, Copy, Clipboard, Trash2, Pencil, FolderPlus as AddRoot, X as XIcon, TerminalSquare,
 } from 'lucide-react'
 import { makeWsFetch } from '../lib/wsScope'
 import { fileKey } from '../lib/fileKey'
@@ -178,13 +178,14 @@ interface TreeNodeProps {
   onDelete: (path: string) => void
   onRename: (path: string) => void
   onFocusDir: (path: string) => void
+  onOpenTerminal?: (wsId: string, path: string) => void
 }
 
 /* ── Tree node ── */
 function TreeNode({
   entry, depth, rootId, onSelect, onToggle, expanded, authFetch,
   onRefresh, selectedPath, gitMap, presenceMap, clipboard, setClipboard,
-  onPaste, onDelete, onRename, onFocusDir,
+  onPaste, onDelete, onRename, onFocusDir, onOpenTerminal,
 }: TreeNodeProps) {
   const [children, setChildren] = useState<TreeEntry[] | null>(null)
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null)
@@ -232,6 +233,7 @@ function TreeNode({
     // Copy available for both files and directories (directories use recursive backend copy).
     { label: 'Copy', icon: Copy, action: () => setClipboard({ path: entry.path, op: 'copy', isDir: entry.isDir }) },
     ...(entry.isDir ? [{ label: 'Paste', icon: Clipboard, action: () => onPaste(entry.path) }] : []),
+    ...(entry.isDir && onOpenTerminal ? [{ label: 'Open in Integrated Terminal', icon: TerminalSquare, action: () => onOpenTerminal(rootId, entry.path) }] : []),
     { separator: true },
     { label: 'Rename', icon: Pencil, action: () => onRename(entry.path) },
     { label: 'Delete', icon: Trash2, action: () => onDelete(entry.path) },
@@ -318,6 +320,7 @@ function TreeNode({
               gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
               onPaste={onPaste} onDelete={onDelete} onRename={onRename}
               onFocusDir={onFocusDir}
+              onOpenTerminal={onOpenTerminal}
             />
           ))}
         </div>
@@ -370,12 +373,13 @@ interface RootSectionProps {
   onClose: () => void
   canClose: boolean
   showHeader: boolean
+  onOpenTerminal?: (wsId: string, path: string) => void
 }
 
 /* ── One workspace root: a collapsible section with its own scoped file tree. ──
    `ws` is { id, name, root }. All file/git calls are rewritten to this root's
    /api/workspaces/<id>/... endpoints, so several roots coexist independently. */
-function RootSection({ ws, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onFocus, onClose, canClose, showHeader }: RootSectionProps) {
+function RootSection({ ws, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onFocus, onClose, canClose, showHeader, onOpenTerminal }: RootSectionProps) {
   // wsFetch mirrors authFetch but pins every legacy /api/<service> path to THIS
   // workspace, so the tree, git status, and mutations act on this root alone.
   const wsFetch = useMemo(() => makeWsFetch(authFetch, ws.id), [authFetch, ws.id])
@@ -582,6 +586,7 @@ function RootSection({ ws, authFetch, onFileSelect, selectedPath, roster, regist
                 gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
                 onPaste={(dir) => { void handlePaste(dir) }} onDelete={handleDelete} onRename={handleRename}
                 onFocusDir={setFocusedDir}
+                onOpenTerminal={onOpenTerminal}
               />
             ))}
             {files.length === 0 && (
@@ -611,10 +616,11 @@ export interface FileExplorerProps {
   onAddFolder?: () => void
   onCloseWorkspace?: (id: string) => void
   roster?: PresenceMember[]
+  onOpenTerminal?: (wsId: string, path: string) => void
 }
 
 /* ── Main explorer: renders every open workspace as a root section. ── */
-export default function FileExplorer({ authFetch, workspaces = [], onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [] }: FileExplorerProps) {
+export default function FileExplorer({ authFetch, workspaces = [], onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [], onOpenTerminal }: FileExplorerProps) {
   const [focusedRoot, setFocusedRoot] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const sectionActions = useRef<Record<string, ExplorerActions>>({})
@@ -675,6 +681,7 @@ export default function FileExplorer({ authFetch, workspaces = [], onFileSelect,
             onFocus={() => setFocusedRoot(ws.id)}
             canClose={roots.length > 1 && !!onCloseWorkspace}
             onClose={() => onCloseWorkspace?.(ws.id)}
+            onOpenTerminal={onOpenTerminal}
           />
         ))}
       </div>
