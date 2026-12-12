@@ -147,6 +147,18 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 	}
 
 	branch, _ := h.run("branch", "--show-current")
+	var ahead, behind *int
+	if counts, countErr := h.run("rev-list", "--left-right", "--count", "HEAD...@{upstream}"); countErr == nil {
+		parts := strings.Fields(counts)
+		if len(parts) == 2 {
+			if aheadCount, aheadErr := strconv.Atoi(parts[0]); aheadErr == nil {
+				if behindCount, behindErr := strconv.Atoi(parts[1]); behindErr == nil {
+					ahead = &aheadCount
+					behind = &behindCount
+				}
+			}
+		}
+	}
 
 	files := []StatusFile{}
 	if out != "" {
@@ -212,6 +224,8 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 		"branch": branch,
 		"files":  files,
 		"isRepo": true,
+		"ahead":  ahead,
+		"behind": behind,
 	})
 }
 

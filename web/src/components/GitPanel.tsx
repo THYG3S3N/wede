@@ -65,6 +65,8 @@ interface GitStatus {
   branch: string
   files: GitStatusFile[]
   isRepo?: boolean
+  ahead: number | null
+  behind: number | null
 }
 
 interface GitBranchInfo {
@@ -1573,7 +1575,7 @@ interface GitStashesResponse {
 }
 
 export default function GitPanel({ authFetch, visible, readOnly = false, onOpenGraph }: GitPanelProps) {
-  const [status, setStatus]     = useState<GitStatus>({ branch: '', files: [], isRepo: true })
+  const [status, setStatus]     = useState<GitStatus>({ branch: '', files: [], isRepo: true, ahead: null, behind: null })
   const [branches, setBranches] = useState<GitBranchInfo[]>([])
   const [remotes, setRemotes]   = useState<GitRemote[]>([])
   const [stashes, setStashes]   = useState<GitStash[]>([])
@@ -1750,6 +1752,7 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
       const data: ErrorResponse & { output?: string } = await res.json()
       if (data.error) {
         setRemoteMsg('Error: ' + data.error)
+        void refresh(true)
       } else {
         setRemoteMsg(data.output || op + ' successful')
         void refresh(true)
@@ -1855,6 +1858,7 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
   return (
     <div className="h-full flex flex-col bg-bg-secondary overflow-hidden">
       <PanelHeader onRefresh={(quiet) => { void refresh(quiet) }} refreshing={refreshing} readOnly={readOnly}
+        branch={status.branch} ahead={status.ahead} behind={status.behind}
         section={section} setSection={setSection} onOpenGraph={onOpenGraph} />
 
       {/* Sub-view title (when not on the main Changes view) */}
@@ -2228,12 +2232,14 @@ interface PanelHeaderProps {
   // Unused by this component — a vestigial prop passed by the "not a repo"
   // render path below; kept (typed, but ignored) to avoid changing that call site.
   branch?: string | null
+  ahead?: number | null
+  behind?: number | null
   section?: string
   setSection?: (section: string) => void
   onOpenGraph?: () => void
 }
 
-function PanelHeader({ onRefresh, refreshing, readOnly, section, setSection, onOpenGraph }: PanelHeaderProps) {
+function PanelHeader({ onRefresh, refreshing, readOnly, branch, ahead, behind, section, setSection, onOpenGraph }: PanelHeaderProps) {
   const btn = 'p-1.5 rounded-md transition-colors shrink-0'
   const inactive = 'text-text-muted hover:text-text-primary hover:bg-bg-hover'
   return (
@@ -2248,22 +2254,40 @@ function PanelHeader({ onRefresh, refreshing, readOnly, section, setSection, onO
           </span>
         )}
       </div>
-      <div className="flex items-center gap-0.5 shrink-0">
-        <button onClick={onOpenGraph} title="Open Git Graph" className={`${btn} ${inactive}`}>
-          <GitCommit className="w-3.5 h-3.5" />
-        </button>
-        <button onClick={() => setSection!(section === 'branches' ? 'changes' : 'branches')} title="Branches"
-          className={`${btn} ${section === 'branches' ? 'text-accent bg-accent/10' : inactive}`}>
-          <GitBranch className="w-3.5 h-3.5" />
-        </button>
-        <button onClick={() => setSection!(section === 'remotes' ? 'changes' : 'remotes')} title="Remotes"
-          className={`${btn} ${section === 'remotes' ? 'text-accent bg-accent/10' : inactive}`}>
-          <CloudDownload className="w-3.5 h-3.5" />
-        </button>
-        <button onClick={() => onRefresh(false)} title="Refresh"
-          className={`${btn} ${inactive} ${refreshing ? 'animate-spin' : ''}`}>
-          <RefreshCw className="w-3.5 h-3.5" />
-        </button>
+      <div className="flex items-center gap-2 min-w-0 overflow-hidden">
+        {branch && (
+          <div className="flex items-center gap-1.5 min-w-0 text-[10px]" title={`Branch: ${branch}`}>
+            <GitBranch className="w-3 h-3 text-accent shrink-0" />
+            <span className="font-mono text-text-secondary truncate max-w-[100px]">{branch}</span>
+            {ahead == null || behind == null ? (
+              <span className="text-text-muted whitespace-nowrap">No upstream</span>
+            ) : ahead === 0 && behind === 0 ? (
+              <span className="text-text-muted whitespace-nowrap">Up to date</span>
+            ) : (
+              <span className="flex items-center gap-1 whitespace-nowrap">
+                {ahead > 0 && <span className="text-text-muted">↑ {ahead}</span>}
+                {behind > 0 && <span className="text-text-muted">↓ {behind}</span>}
+              </span>
+            )}
+          </div>
+        )}
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button onClick={onOpenGraph} title="Open Git Graph" className={`${btn} ${inactive}`}>
+            <GitCommit className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={() => setSection!(section === 'branches' ? 'changes' : 'branches')} title="Branches"
+            className={`${btn} ${section === 'branches' ? 'text-accent bg-accent/10' : inactive}`}>
+            <GitBranch className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={() => setSection!(section === 'remotes' ? 'changes' : 'remotes')} title="Remotes"
+            className={`${btn} ${section === 'remotes' ? 'text-accent bg-accent/10' : inactive}`}>
+            <CloudDownload className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={() => onRefresh(false)} title="Refresh"
+            className={`${btn} ${inactive} ${refreshing ? 'animate-spin' : ''}`}>
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   )

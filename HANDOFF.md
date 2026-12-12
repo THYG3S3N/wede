@@ -7,3 +7,5 @@ Implemented “Open in Integrated Terminal” in the file explorer context menu 
 Test status: not run, per request (no build, lint, or automated tests). Dependencies were not changed. No commit or push was made.
 
 Git status now receives untrimmed output from the existing Git runner so the leading porcelain status column is preserved; other `run()` calls retain their trimming behavior. The API contract and status parser are unchanged. No build, lint, automated tests, commit, or push was run.
+
+Git status now includes `ahead` and `behind` counts from the current branch's upstream; unavailable upstream counts are `null`. The Git panel shows Push/Pull counts or the appropriate sync state beside the current branch, including on mobile. Status refreshes after Commit, Fetch, Pull, Push, and branch checkout. Existing read-only restrictions remain in place. No build, lint, automated tests, commit, or push was run.
