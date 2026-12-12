@@ -1559,6 +1559,8 @@ export interface GitPanelProps {
   authFetch: AuthFetch
   visible: boolean
   readOnly?: boolean
+  workspaceId?: string | null
+  autoFetchEnabled?: boolean
   onOpenGraph?: () => void
 }
 
@@ -1574,7 +1576,7 @@ interface GitStashesResponse {
   stashes?: GitStash[]
 }
 
-export default function GitPanel({ authFetch, visible, readOnly = false, onOpenGraph }: GitPanelProps) {
+export default function GitPanel({ authFetch, visible, readOnly = false, workspaceId, autoFetchEnabled = true, onOpenGraph }: GitPanelProps) {
   const [status, setStatus]     = useState<GitStatus>({ branch: '', files: [], isRepo: true, ahead: null, behind: null })
   const [branches, setBranches] = useState<GitBranchInfo[]>([])
   const [remotes, setRemotes]   = useState<GitRemote[]>([])
@@ -1593,6 +1595,8 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
   const [newRemoteUrl, setNewRemoteUrl]   = useState('')
   const [addingRemote, setAddingRemote]   = useState(false)
   const [mergingBranch, setMergingBranch] = useState<string | null>(null)
+  const autoFetchStarted = useRef(new Set<string>())
+  const autoFetchInFlight = useRef(new Set<string>())
 
   const showToast = useCallback((message: string, type: 'error' | 'success' = 'error') => {
     setToast({ message, type })
@@ -1622,6 +1626,34 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => { void refresh(true) }, [refresh])
   /* eslint-enable react-hooks/set-state-in-effect */
+
+  useEffect(() => {
+    if (!autoFetchEnabled || !workspaceId || !visible || !status.isRepo || remotes.length === 0) return
+    if (autoFetchStarted.current.has(workspaceId) || autoFetchInFlight.current.has(workspaceId)) return
+
+    autoFetchStarted.current.add(workspaceId)
+    autoFetchInFlight.current.add(workspaceId)
+    void (async () => {
+      try {
+        const remote = remotes[0]?.name
+        if (!remote) return
+        const res = await authFetch('/api/git/fetch', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ remote }),
+        })
+        const data: ErrorResponse & { output?: string } = await res.json()
+        if (!res.ok || data.error) {
+          showToast(data.error || 'Fetch failed', 'error')
+        } else {
+          await refresh(true)
+        }
+      } catch (e) {
+        showToast(errMessage(e, 'Fetch failed'), 'error')
+      } finally {
+        autoFetchInFlight.current.delete(workspaceId)
+      }
+    })()
+  }, [authFetch, autoFetchEnabled, refresh, remotes, showToast, status.isRepo, visible, workspaceId])
 
   // handleStage/handleUnstage/handleStageAll/handleUnstageAll previously had
   // no try/catch, unlike handleDiscard/handleMergeBranch right below them — a
@@ -2260,7 +2292,7 @@ function PanelHeader({ onRefresh, refreshing, readOnly, branch, ahead, behind, s
             <GitBranch className="w-3 h-3 text-accent shrink-0" />
             <span className="font-mono text-text-secondary truncate max-w-[100px]">{branch}</span>
             {ahead == null || behind == null ? (
-              <span className="text-text-muted whitespace-nowrap">No upstream</span>
+              <span className="text-text-muted whitespace-nowrap">Sync status unavailable</span>
             ) : ahead === 0 && behind === 0 ? (
               <span className="text-text-muted whitespace-nowrap">Up to date</span>
             ) : (
