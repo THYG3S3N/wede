@@ -4,12 +4,13 @@ import type { useWorkspaces } from '../hooks/useWorkspaces'
 
 export interface WorkspaceSwitcherProps {
   workspacesApi: ReturnType<typeof useWorkspaces>
+  workspaceId: string | null
 }
 
 // WorkspaceSwitcher shows the active workspace ("workspace") and lets you switch between
 // open workspaces or open a new one. Workspaces are the multi-workspace backbone: each is an
 // isolated workspace served by the same wede instance.
-export default function WorkspaceSwitcher({ workspacesApi }: WorkspaceSwitcherProps) {
+export default function WorkspaceSwitcher({ workspacesApi, workspaceId }: WorkspaceSwitcherProps) {
   const [open, setOpen] = useState(false)
   const [adding, setAdding] = useState(false)
   const [path, setPath] = useState('')
@@ -19,7 +20,7 @@ export default function WorkspaceSwitcher({ workspacesApi }: WorkspaceSwitcherPr
   const ref = useRef<HTMLDivElement>(null)
 
   const workspaces = workspacesApi?.workspaces || []
-  const activeId = workspacesApi?.activeWorkspaceId
+  const activeId = workspaceId
   const active = workspaces.find((r) => r.id === activeId)
 
   // Close on outside click.
@@ -48,11 +49,11 @@ export default function WorkspaceSwitcher({ workspacesApi }: WorkspaceSwitcherPr
     <div className="relative" ref={ref}>
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex items-center gap-1.5 px-2 py-1 rounded-md text-[12px] text-text-secondary hover:text-text-primary hover:bg-bg-hover transition-colors"
+        className="flex items-center gap-2 px-2 py-1.5 rounded-md text-[16px] font-semibold text-text-primary hover:bg-bg-hover transition-colors"
         title="Switch workspace">
-        <Boxes className="w-3.5 h-3.5 text-accent" />
-        <span className="max-w-32 truncate font-medium">{active?.name || 'default'}</span>
-        <ChevronDown className="w-3 h-3 opacity-60" />
+        <Boxes className="w-[18px] h-[18px] text-accent" />
+        <span className="max-w-36 truncate">{active?.name || 'default'}</span>
+        <ChevronDown className="w-4 h-4 opacity-60" />
       </button>
 
       {open && (
@@ -63,12 +64,12 @@ export default function WorkspaceSwitcher({ workspacesApi }: WorkspaceSwitcherPr
               <button
                 key={r.id}
                 onClick={() => { workspacesApi.setActiveWorkspaceId(r.id); setOpen(false) }}
-                className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-[12px] text-text-secondary hover:text-text-primary hover:bg-bg-hover transition-colors text-left">
+                className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-[13px] hover:text-text-primary hover:bg-bg-hover transition-colors text-left ${r.id === activeId ? 'text-accent bg-accent/10' : 'text-text-secondary'}`}>
                 <span className="w-3.5 shrink-0">
                   {r.id === activeId && <Check className="w-3.5 h-3.5 text-accent" />}
                 </span>
                 <span className="flex-1 min-w-0">
-                  <span className="block truncate font-medium">{r.name}</span>
+                  <span className={`block truncate ${r.id === activeId ? 'text-[16px] font-semibold' : 'font-medium'}`}>{r.name}</span>
                   <span className="block truncate text-[10px] text-text-muted">{r.root}</span>
                 </span>
               </button>

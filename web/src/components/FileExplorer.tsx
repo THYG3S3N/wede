@@ -362,6 +362,7 @@ function ConfirmDialog({ message, onConfirm, onCancel }: ConfirmDialogProps) {
 
 interface RootSectionProps {
   ws: WorkspaceSummary
+  active: boolean
   authFetch: AuthFetch
   onFileSelect: (entry: FileEntry, opts?: { preview?: boolean }) => void
   selectedPath?: string | null
@@ -379,7 +380,7 @@ interface RootSectionProps {
 /* ── One workspace root: a collapsible section with its own scoped file tree. ──
    `ws` is { id, name, root }. All file/git calls are rewritten to this root's
    /api/workspaces/<id>/... endpoints, so several roots coexist independently. */
-function RootSection({ ws, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onFocus, onClose, canClose, showHeader, onOpenTerminal }: RootSectionProps) {
+function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onFocus, onClose, canClose, showHeader, onOpenTerminal }: RootSectionProps) {
   // wsFetch mirrors authFetch but pins every legacy /api/<service> path to THIS
   // workspace, so the tree, git status, and mutations act on this root alone.
   const wsFetch = useMemo(() => makeWsFetch(authFetch, ws.id), [authFetch, ws.id])
@@ -542,12 +543,12 @@ function RootSection({ ws, authFetch, onFileSelect, selectedPath, roster, regist
     <div className="border-b border-border/40 last:border-b-0" onMouseDownCapture={onFocus}>
       {/* Root header — only shown when multiple roots are open (VS Code parity). */}
       {showHeader && (
-        <div className="group flex items-center h-[26px] px-2 sticky top-0 z-10 bg-bg-secondary hover:bg-bg-hover/60 cursor-pointer select-none"
+        <div className={`group flex items-center min-h-[36px] px-2.5 sticky top-0 z-10 cursor-pointer select-none ${active ? 'bg-accent/10' : 'bg-bg-secondary hover:bg-bg-hover/60'}`}
           onClick={onToggleCollapse}>
-          <span className="w-4 h-4 flex items-center justify-center shrink-0">
-            {collapsed ? <ChevronRight className="w-3 h-3 text-text-muted" /> : <ChevronDown className="w-3 h-3 text-text-muted" />}
+          <span className="w-[18px] h-[18px] flex items-center justify-center shrink-0">
+            {collapsed ? <ChevronRight className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} /> : <ChevronDown className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} />}
           </span>
-          <span className="text-[11px] font-bold uppercase tracking-wide text-text-secondary truncate flex-1" title={ws.root}>{ws.name}</span>
+          <span className={`text-[16px] font-semibold tracking-wide truncate flex-1 ${active ? 'text-accent' : 'text-text-secondary'}`} title={ws.root}>{ws.name}</span>
           <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
             <IconBtn icon={FilePlus} title="New File" onClick={(e) => { e.stopPropagation(); onFocus(); setShowNew('file') }} />
             <IconBtn icon={FolderPlus} title="New Folder" onClick={(e) => { e.stopPropagation(); onFocus(); setShowNew('folder') }} />
@@ -610,6 +611,7 @@ function RootSection({ ws, authFetch, onFileSelect, selectedPath, roster, regist
 export interface FileExplorerProps {
   authFetch: AuthFetch
   workspaces?: WorkspaceSummary[]
+  workspaceId?: string | null
   onFileSelect: (entry: FileEntry, opts?: { preview?: boolean }) => void
   selectedPath?: string | null
   onRegisterActions?: (actions: ExplorerActions) => void
@@ -620,9 +622,9 @@ export interface FileExplorerProps {
 }
 
 /* ── Main explorer: renders every open workspace as a root section. ── */
-export default function FileExplorer({ authFetch, workspaces = [], onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [], onOpenTerminal }: FileExplorerProps) {
+export default function FileExplorer({ authFetch, workspaces = [], workspaceId, onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [], onOpenTerminal }: FileExplorerProps) {
   const [focusedRoot, setFocusedRoot] = useState<string | null>(null)
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(workspaces.filter((ws) => ws.id !== workspaceId).map((ws) => ws.id)))
   const sectionActions = useRef<Record<string, ExplorerActions>>({})
 
   const register = useCallback((wsId: string, actions: ExplorerActions | null) => {
@@ -631,7 +633,14 @@ export default function FileExplorer({ authFetch, workspaces = [], onFileSelect,
   }, [])
 
   const roots = workspaces
-  const activeRoot = (focusedRoot && roots.some((r) => r.id === focusedRoot)) ? focusedRoot : roots[0]?.id
+  const rootIds = roots.map((ws) => ws.id).join('\0')
+  const activeRoot = workspaceId && roots.some((r) => r.id === workspaceId)
+    ? workspaceId
+    : (focusedRoot && roots.some((r) => r.id === focusedRoot)) ? focusedRoot : roots[0]?.id
+
+  useEffect(() => {
+    setCollapsed(new Set(rootIds.split('\0').filter((id) => id && id !== workspaceId)))
+  }, [workspaceId, rootIds])
 
   // Route the command-palette / SSE global triggers to the focused root (new
   // file/folder) or fan out to every root (refresh).
@@ -653,7 +662,7 @@ export default function FileExplorer({ authFetch, workspaces = [], onFileSelect,
     <div className="h-full flex flex-col bg-bg-secondary overflow-hidden">
       {/* Header — single root shows the folder name; multi-root shows "Explorer". */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border shrink-0">
-        <span className="text-[10px] font-bold uppercase tracking-widest text-text-muted truncate">
+        <span className={`text-[16px] font-semibold truncate ${roots.length === 1 && roots[0].id === workspaceId ? 'text-accent' : 'text-text-secondary'}`}>
           {roots.length === 1 ? roots[0].name : 'Explorer'}
         </span>
         <div className="flex items-center gap-0.5">
@@ -672,7 +681,7 @@ export default function FileExplorer({ authFetch, workspaces = [], onFileSelect,
         )}
         {roots.map((ws) => (
           <RootSection
-            key={ws.id} ws={ws} authFetch={authFetch}
+            key={ws.id} ws={ws} active={ws.id === workspaceId} authFetch={authFetch}
             onFileSelect={onFileSelect} selectedPath={selectedPath} roster={roster}
             register={register}
             showHeader={roots.length > 1}

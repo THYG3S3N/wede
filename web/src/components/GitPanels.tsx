@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { ChevronRight, ChevronDown, GitBranch } from 'lucide-react'
 import GitPanel from './GitPanel'
 import { makeWsFetch } from '../lib/wsScope'
@@ -15,14 +15,22 @@ interface GitPanelsProps {
   authFetch: AuthFetch
   workspaces?: WorkspaceSummary[]
   visible: boolean
+  workspaceId?: string | null
+  refreshKey?: number
   readOnly?: boolean
   onOpenGraph?: () => void
 }
 
-export default function GitPanels({ authFetch, workspaces = [], visible, readOnly = false, onOpenGraph }: GitPanelsProps) {
+export default function GitPanels({ authFetch, workspaces = [], workspaceId, refreshKey, visible, readOnly = false, onOpenGraph }: GitPanelsProps) {
   const roots: WorkspaceSummary[] = workspaces
+  const activeWorkspaceId = workspaceId ?? roots[0]?.id ?? null
+  const [expandedWorkspace, setExpandedWorkspace] = useState<string | null>(activeWorkspaceId)
 
-  if (roots.length <= 1) {
+  useEffect(() => {
+    setExpandedWorkspace(activeWorkspaceId)
+  }, [activeWorkspaceId])
+
+  if (roots.length === 0) {
     return <GitPanel authFetch={authFetch} visible={visible} readOnly={readOnly} onOpenGraph={onOpenGraph} />
   }
 
@@ -30,7 +38,9 @@ export default function GitPanels({ authFetch, workspaces = [], visible, readOnl
     <div className="h-full flex flex-col bg-bg-secondary overflow-hidden">
       <div className="flex-1 overflow-y-auto min-h-0">
         {roots.map((ws) => (
-          <RepoSection key={ws.id} ws={ws} authFetch={authFetch} parentVisible={visible} readOnly={readOnly} onOpenGraph={onOpenGraph} />
+          <RepoSection key={ws.id} ws={ws} authFetch={authFetch} parentVisible={visible} readOnly={readOnly} refreshKey={refreshKey}
+            active={ws.id === activeWorkspaceId} open={expandedWorkspace === ws.id}
+            onToggle={() => setExpandedWorkspace((current) => current === ws.id ? null : ws.id)} onOpenGraph={onOpenGraph} />
         ))}
       </div>
     </div>
@@ -42,11 +52,14 @@ interface RepoSectionProps {
   authFetch: AuthFetch
   parentVisible: boolean
   readOnly: boolean
+  refreshKey?: number
+  active: boolean
+  open: boolean
+  onToggle: () => void
   onOpenGraph?: () => void
 }
 
-function RepoSection({ ws, authFetch, parentVisible, readOnly, onOpenGraph }: RepoSectionProps) {
-  const [open, setOpen] = useState(true)
+function RepoSection({ ws, authFetch, parentVisible, readOnly, refreshKey, active, open, onToggle, onOpenGraph }: RepoSectionProps) {
 
   // Pin every /api/git|files/... call this GitPanel makes to this workspace.
   const wsFetch = useMemo(() => makeWsFetch(authFetch, ws.id), [authFetch, ws.id])
@@ -54,16 +67,16 @@ function RepoSection({ ws, authFetch, parentVisible, readOnly, onOpenGraph }: Re
   return (
     <div className="border-b border-border/50">
       <button
-        onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center gap-1.5 px-2 h-[26px] sticky top-0 z-10 bg-bg-secondary hover:bg-bg-hover/60 select-none">
-        {open ? <ChevronDown className="w-3 h-3 text-text-muted shrink-0" /> : <ChevronRight className="w-3 h-3 text-text-muted shrink-0" />}
-        <GitBranch className="w-3 h-3 text-text-muted shrink-0" />
-        <span className="text-[11px] font-bold uppercase tracking-wide text-text-secondary truncate" title={ws.root}>{ws.name}</span>
+        onClick={onToggle}
+        className={`w-full flex items-center gap-2 px-2.5 min-h-[36px] sticky top-0 z-10 select-none transition-colors ${active ? 'bg-accent/10 text-accent' : 'bg-bg-secondary text-text-secondary hover:bg-bg-hover/60'}`}>
+        {open ? <ChevronDown className={`w-[18px] h-[18px] shrink-0 ${active ? 'text-accent' : 'text-text-muted'}`} /> : <ChevronRight className={`w-[18px] h-[18px] shrink-0 ${active ? 'text-accent' : 'text-text-muted'}`} />}
+        <GitBranch className={`w-[18px] h-[18px] shrink-0 ${active ? 'text-accent' : 'text-text-muted'}`} />
+        <span className={`text-[16px] font-semibold tracking-wide truncate ${active ? 'text-accent' : 'text-text-secondary'}`} title={ws.root}>{ws.name}</span>
       </button>
       {open && (
         // Bounded height so several repos share the sidebar without one dominating.
         <div className="max-h-[60vh] overflow-hidden flex flex-col">
-          <GitPanel authFetch={wsFetch} visible={parentVisible && open} readOnly={readOnly} onOpenGraph={onOpenGraph} />
+          <GitPanel authFetch={wsFetch} visible={parentVisible && open} readOnly={readOnly} refreshKey={active ? refreshKey : undefined} onOpenGraph={onOpenGraph} />
         </div>
       )}
     </div>

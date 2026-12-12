@@ -96,6 +96,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     return saved ? (normalizeTabIdentity({ path: saved }, workspaceId)?.path ?? null) : null
   })
   const [autoFetchToast, setAutoFetchToast] = useState<GitToastState | null>(null)
+  const [gitPanelRefreshKey, setGitPanelRefreshKey] = useState(0)
   const autoFetchGeneration = useRef(0)
   const autoFetchInFlight = useRef(new Set<string>())
   const autoFetchWorkspace = useRef<string | null>(null)
@@ -138,6 +139,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         if (generation === autoFetchGeneration.current && wsId === autoFetchWorkspace.current) {
           setGitBranch(updatedStatus.branch || '')
           setGitChanges(updatedStatus.files?.length || 0)
+          setGitPanelRefreshKey((key) => key + 1)
         }
       } catch (e) {
         if (generation === autoFetchGeneration.current && wsId === autoFetchWorkspace.current) {
@@ -1031,7 +1033,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         <div className="flex-1 min-h-0 relative">
           {mobilePanel === 'files' && (
             <div className="h-full animate-fade-in">
-              <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
+              <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
             </div>
           )}
           {mobilePanel === 'code' && (
@@ -1047,7 +1049,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             </div>
           )}
           {mobilePanel === 'git' && (
-            <div className="h-full animate-fade-in"><GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} visible readOnly={role === 'viewer'} /></div>
+            <div className="h-full animate-fade-in"><GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} refreshKey={gitPanelRefreshKey} visible readOnly={role === 'viewer'} /></div>
           )}
           {mobilePanel === 'settings' && (
             <div className="h-full animate-fade-in">
@@ -1131,7 +1133,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             <span className="max-w-36 truncate font-medium">{folderName}</span>
           </button>
 
-          {workspacesApi && <WorkspaceSwitcher workspacesApi={workspacesApi} />}
+          {workspacesApi && <WorkspaceSwitcher workspacesApi={workspacesApi} workspaceId={workspaceId} />}
 
           {collabRoster.length > 0 && (
             <>
@@ -1273,7 +1275,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             <div style={{ width: sidebarWidth }} className="shrink-0 flex flex-col border-r border-border overflow-hidden bg-bg-secondary">
               {/* File explorer stays mounted (hidden when inactive) so its tree + expansion persist across tab switches. */}
               <div className={`flex-1 min-h-0 ${sidebarTab === 'files' ? 'flex flex-col' : 'hidden'}`}>
-                <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
+                <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
               </div>
               {sidebarTab === 'search' && <SearchPanel authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} readOnly={role === 'viewer'} onOpenFile={(entry, line) => {
                 // Search spans all roots; each result carries its own workspaceId,
@@ -1287,7 +1289,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
                   ))
                 }, 50)
               }} />}
-              {sidebarTab === 'git' && <GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} visible readOnly={role === 'viewer'} onOpenGraph={openGitGraph} />}
+              {sidebarTab === 'git' && <GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} refreshKey={gitPanelRefreshKey} visible readOnly={role === 'viewer'} onOpenGraph={openGitGraph} />}
               {sidebarTab === 'chat' && <Chat workspaceId={workspaceId} workspaceName={(workspacesApi?.workspaces || []).find((w) => w.id === workspaceId)?.name} token={token} username={username} color={colorFromName(username)} />}
               {sidebarTab === 'api' && <ApiCollections api={apiClient} readOnly={role === 'viewer'} onOpenRequest={openApiClient} />}
               {sidebarTab === 'tasks' && <TasksPanel tasks={tasks} onRun={runTask} readOnly={role === 'viewer'} />}
