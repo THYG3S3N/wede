@@ -4,7 +4,7 @@ import {
   highlightActiveLine, drawSelection, highlightSpecialChars,
   rectangularSelection, crosshairCursor,
 } from '@codemirror/view'
-import { EditorState, Compartment, type Extension, type StateField, type StateEffect } from '@codemirror/state'
+import { EditorState, EditorSelection, Compartment, Annotation, type Extension, type StateField, type StateEffect } from '@codemirror/state'
 import { defaultKeymap, indentWithTab, history, historyKeymap } from '@codemirror/commands'
 import {
   syntaxHighlighting, defaultHighlightStyle, bracketMatching,
@@ -18,6 +18,8 @@ import * as Y from 'yjs'
 import { yCollab } from 'y-codemirror.next'
 import { useTheme } from '../hooks/useTheme'
 import { Code } from 'lucide-react'
+
+const externalContentSync = Annotation.define<boolean>()
 
 import { javascript } from '@codemirror/lang-javascript'
 import { html } from '@codemirror/lang-html'
@@ -293,7 +295,8 @@ export default function Editor({ file, content, onChange, onSave, onCursorChange
         EditorView.updateListener.of((update) => {
           // Skip onChange under collab so IDE never marks the tab modified or
           // triggers its debounced REST auto-save (the doc WS handles sync+persist).
-          if (!collabOn && update.docChanged) onChangeRef.current?.(update.state.doc.toString())
+          const isExternalSync = update.transactions.some((tr) => tr.annotation(externalContentSync))
+          if (!collabOn && update.docChanged && !isExternalSync) onChangeRef.current?.(update.state.doc.toString())
           if (update.selectionSet || update.docChanged) {
             const pos = update.state.selection.main.head
             const line = update.state.doc.lineAt(pos)
@@ -404,7 +407,24 @@ export default function Editor({ file, content, onChange, onSave, onCursorChange
     if (!view) return
     const current = view.state.doc.toString()
     if (content !== undefined && content !== current) {
-      view.dispatch({ changes: { from: 0, to: current.length, insert: content || '' } })
+      const next = content || ''
+      const selection = view.state.selection
+      const clamp = (position: number) => Math.min(position, next.length)
+      const scrollTop = view.scrollDOM.scrollTop
+      const scrollLeft = view.scrollDOM.scrollLeft
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: next },
+        selection: EditorSelection.create(
+          selection.ranges.map((range) => EditorSelection.range(clamp(range.anchor), clamp(range.head))),
+          selection.mainIndex,
+        ),
+        annotations: externalContentSync.of(true),
+      })
+      requestAnimationFrame(() => {
+        if (viewRef.current !== view) return
+        view.scrollDOM.scrollTop = scrollTop
+        view.scrollDOM.scrollLeft = scrollLeft
+      })
     }
   }, [content, collab?.ytext])
 

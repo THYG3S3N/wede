@@ -103,6 +103,9 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     const saved = localStorage.getItem('wede_activeTab')
     return saved ? (normalizeTabIdentity({ path: saved }, workspaceId)?.path ?? null) : null
   })
+  const tabsRef = useRef(tabs)
+  useEffect(() => { tabsRef.current = tabs }, [tabs])
+  const [externalConflictWarnings, setExternalConflictWarnings] = useState<Record<string, string>>({})
   const [autoFetchToast, setAutoFetchToast] = useState<GitToastState | null>(null)
   const [gitStatus, setGitStatus] = useState<IDEGitStatus>({ workspaceId, branch: '', files: [], ahead: null, behind: null })
   const reportGitStatus = useCallback((wsId: string, status: GitStatusSnapshot) => {
@@ -283,6 +286,13 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
   const [showUserMenu, setShowUserMenu] = useState(false)
   const [saving, setSaving] = useState(false)
   const [autoSaveStatus, setAutoSaveStatus] = useState<'' | 'saving' | 'saved'>('') // 'saving'|'saved'|''
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const autoSaveTabPathRef = useRef<string | null>(null)
+  const fileWriteCountsRef = useRef(new Map<string, number>())
+  const externalReadInFlightRef = useRef(new Set<string>())
+  const pendingExternalReadsRef = useRef(new Set<string>())
+  const reloadExternalFilesRef = useRef<(wsId: string) => void>(() => {})
+  const collabFilePathRef = useRef<string | null>(null)
   const [showCommandPalette, setShowCommandPalette] = useState(false)
   const [showQuickOpen, setShowQuickOpen] = useState(false)
   const [mdPreviewPaths, setMdPreviewPaths] = useState<Set<string>>(() => new Set())
@@ -399,6 +409,127 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     return () => { active = false; clearInterval(interval) }
   }, [authFetch, reportGitStatus, workspaceId])
 
+  const beginFileWrite = useCallback((key: string) => {
+    fileWriteCountsRef.current.set(key, (fileWriteCountsRef.current.get(key) || 0) + 1)
+    if (externalReadInFlightRef.current.has(key)) pendingExternalReadsRef.current.add(key)
+  }, [])
+  const endFileWrite = useCallback((key: string, wsId: string) => {
+    const remaining = (fileWriteCountsRef.current.get(key) || 1) - 1
+    if (remaining > 0) fileWriteCountsRef.current.set(key, remaining)
+    else {
+      fileWriteCountsRef.current.delete(key)
+      if (pendingExternalReadsRef.current.has(key)) {
+        queueMicrotask(() => reloadExternalFilesRef.current(wsId))
+      }
+    }
+  }, [])
+  const markExternalConflict = useCallback((tab: Tab) => {
+    setExternalConflictWarnings((prev) => ({
+      ...prev,
+      [tab.path]: `External changes detected in ${tab.name || 'this file'}. Your unsaved edits were kept; automatic saving is paused for this file.`,
+    }))
+    if (autoSaveTabPathRef.current === tab.path) {
+      clearTimeout(autoSaveTimerRef.current)
+      autoSaveTimerRef.current = undefined
+      autoSaveTabPathRef.current = null
+    }
+  }, [])
+  const clearExternalConflict = useCallback((key: string) => {
+    setExternalConflictWarnings((prev) => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }, [])
+
+  const writeFileContent = useCallback(async (tab: Tab, content: string) => {
+    beginFileWrite(tab.path)
+    try {
+      const res = await authFetch(workspaceUrl(tab.workspaceId as string, '/files/write'), {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: tab.rel, content }),
+      })
+      if (res.ok) clearExternalConflict(tab.path)
+      return res.ok
+    } finally {
+      endFileWrite(tab.path, tab.workspaceId as string)
+    }
+  }, [authFetch, beginFileWrite, clearExternalConflict, endFileWrite])
+
+  useEffect(() => {
+    const active = tabsRef.current.find((tab) => tab.path === activeTab)
+    collabFilePathRef.current = editorSettings.collab && active && !active.type && active.fileType == null
+      ? active.path
+      : null
+  }, [activeTab, editorSettings.collab, tabs])
+
+  const reloadOpenTextFiles = useCallback(async (wsId: string) => {
+    const candidates = tabsRef.current.filter((tab) =>
+      tab.workspaceId === wsId && !tab.type && tab.fileType == null &&
+      typeof tab.rel === 'string' && typeof tab.content === 'string' && typeof tab.originalContent === 'string'
+    )
+    await Promise.all(candidates.map(async (snapshot) => {
+      const key = snapshot.path
+      if (collabFilePathRef.current === key) return
+      if ((fileWriteCountsRef.current.get(key) || 0) > 0) {
+        pendingExternalReadsRef.current.add(key)
+        return
+      }
+      if (externalReadInFlightRef.current.has(key)) {
+        pendingExternalReadsRef.current.add(key)
+        return
+      }
+      pendingExternalReadsRef.current.delete(key)
+      externalReadInFlightRef.current.add(key)
+      try {
+        const res = await authFetch(workspaceUrl(wsId, `/files/read?path=${encodeURIComponent(snapshot.rel || '')}`))
+        if (!res.ok) return
+        const data: FileReadResponse = await res.json()
+        if (typeof data.content !== 'string' || data.fileType) return
+
+        const latest = tabsRef.current.find((tab) => tab.path === key)
+        if (!latest || latest.workspaceId !== wsId) return
+        if ((fileWriteCountsRef.current.get(key) || 0) > 0) {
+          pendingExternalReadsRef.current.add(key)
+          return
+        }
+        if (data.content === latest.originalContent) return
+
+        if (latest.originalContent !== snapshot.originalContent || latest.content !== snapshot.content) {
+          if (latest.modified || latest.content !== latest.originalContent) markExternalConflict(latest)
+          else pendingExternalReadsRef.current.add(key)
+          return
+        }
+
+        if (latest.modified || latest.content !== latest.originalContent) {
+          markExternalConflict(latest)
+          return
+        }
+
+        setTabs((prev) => prev.map((tab) => tab.path === key
+          ? { ...tab, content: data.content, originalContent: data.content, modified: false }
+          : tab))
+        clearExternalConflict(key)
+      } catch {
+        // A read error or deleted file leaves the open editor content untouched.
+      } finally {
+        externalReadInFlightRef.current.delete(key)
+        if (pendingExternalReadsRef.current.has(key) && (fileWriteCountsRef.current.get(key) || 0) === 0) {
+          queueMicrotask(() => reloadExternalFilesRef.current(wsId))
+        }
+      }
+    }))
+  }, [authFetch, markExternalConflict, clearExternalConflict])
+
+  useEffect(() => {
+    reloadExternalFilesRef.current = (wsId) => { void reloadOpenTextFiles(wsId) }
+  }, [reloadOpenTextFiles])
+
+  useEffect(() => {
+    if (workspaceId) void reloadOpenTextFiles(workspaceId)
+  }, [workspaceId, reloadOpenTextFiles])
+
   // ── File watching SSE — workspace change events ──
   // When the server detects a file change it sends {"type":"change"} which
   // triggers a git-status refresh and signals the explorer to reload.
@@ -425,6 +556,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
               if (!active || !workspaceId) return
               reportGitStatus(workspaceId, data)
             }).catch(() => {})
+            if (workspaceId) reloadExternalFilesRef.current(workspaceId)
             // Signal explorer to reload.
             sseExplorerRefreshRef.current?.()
           }
@@ -445,17 +577,17 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
 
   // ── Auto-save ──
   // After a configurable debounce (1.5 s by default) auto-save dirty tabs.
-  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const triggerAutoSave = useCallback((tab: Tab, content: string) => {
     if (!editorSettings.autoSave) return
     clearTimeout(autoSaveTimerRef.current)
+    autoSaveTabPathRef.current = tab.path
     autoSaveTimerRef.current = setTimeout(async () => {
+      autoSaveTimerRef.current = undefined
+      autoSaveTabPathRef.current = null
       setAutoSaveStatus('saving')
       try {
-        await authFetch(workspaceUrl(tab.workspaceId as string, '/files/write'), {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: tab.rel, content }),
-        })
+        const written = await writeFileContent(tab, content)
+        if (!written) { setAutoSaveStatus(''); return }
         setTabs((prev) => prev.map((t) =>
           t.path === tab.path ? { ...t, originalContent: content, modified: t.content !== content } : t
         ))
@@ -465,7 +597,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         setAutoSaveStatus('')
       }
     }, 1500)
-  }, [authFetch, editorSettings.autoSave])
+  }, [editorSettings.autoSave, writeFileContent])
 
   // ── Close tab ── (defined here so it is reachable by the keyboard-shortcut
   // useEffect below — Vite/Rolldown's const hoisting can trigger a TDZ when
@@ -537,17 +669,16 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
   const saveAll = useCallback(async () => {
     const modifiedTabs = tabs.filter((t) => t.modified && t.type !== 'browser')
     await Promise.all(modifiedTabs.map(async (tab) => {
+      const contentToSave = tab.content || ''
       try {
-        await authFetch(workspaceUrl(tab.workspaceId as string, '/files/write'), {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: tab.rel, content: tab.content }),
-        })
+        const written = await writeFileContent(tab, contentToSave)
+        if (!written) return
         setTabs((prev) => prev.map((t) =>
-          t.path === tab.path ? { ...t, originalContent: t.content, modified: false } : t
+          t.path === tab.path ? { ...t, originalContent: contentToSave, modified: t.content !== contentToSave } : t
         ))
       } catch { /* ignore */ }
     }))
-  }, [tabs, authFetch])
+  }, [tabs, writeFileContent])
 
   // ── Git stage/unstage all via command palette ──
   // Both previously had no try/catch — invoked as onGitStageAll={gitStageAll}
@@ -768,11 +899,11 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     setTabs((prev) => prev.map((t) => {
       if (t.path !== key) return t
       const modified = newContent !== t.originalContent
-      if (modified) triggerAutoSave({ ...t, content: newContent }, newContent)
+      if (modified && !externalConflictWarnings[key]) triggerAutoSave({ ...t, content: newContent }, newContent)
       // Editing pins the tab (leaves preview mode), like VS Code.
       return { ...t, content: newContent, modified, preview: modified ? false : t.preview }
     }))
-  }, [triggerAutoSave])
+  }, [externalConflictWarnings, triggerAutoSave])
 
   const FORMAT_EXTS = new Set(['go', 'js', 'jsx', 'ts', 'tsx', 'css', 'json', 'html', 'md', 'py'])
 
@@ -823,13 +954,12 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
               // We use a local variable so we don't need to wait for state flush.
               setSaving(true)
               try {
-                await authFetch(workspaceUrl(tab.workspaceId as string, '/files/write'), {
-                  method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ path: tab.rel, content: data.content }),
-                })
-                setTabs((prev) => prev.map((t) =>
-                  t.path === tab.path ? { ...t, originalContent: data.content, modified: false } : t
-                ))
+                const written = await writeFileContent(tab, data.content)
+                if (written) {
+                  setTabs((prev) => prev.map((t) =>
+                    t.path === tab.path ? { ...t, originalContent: data.content, modified: t.content !== data.content } : t
+                  ))
+                }
               } catch { /* ignore */ }
               setSaving(false)
               return
@@ -839,17 +969,17 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       }
     }
     setSaving(true)
+    const contentToSave = tab.content || ''
     try {
-      await authFetch(workspaceUrl(tab.workspaceId as string, '/files/write'), {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: tab.rel, content: tab.content }),
-      })
-      setTabs((prev) => prev.map((t) =>
-        t.path === activeTab ? { ...t, originalContent: t.content, modified: false } : t
-      ))
+      const written = await writeFileContent(tab, contentToSave)
+      if (written) {
+        setTabs((prev) => prev.map((t) =>
+          t.path === activeTab ? { ...t, originalContent: contentToSave, modified: t.content !== contentToSave } : t
+        ))
+      }
     } catch { /* ignore */ }
     setSaving(false)
-  }, [tabs, activeTab, authFetch, editorSettings.formatOnSave]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tabs, activeTab, authFetch, editorSettings.formatOnSave, writeFileContent]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const currentTab = tabs.find((t) => t.path === activeTab)
   const hasModified = tabs.some((t) => t.modified)
@@ -1415,6 +1545,12 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
 
       {/* Collaborators' live mouse cursors */}
       {shareCursors && <RemoteCursors mice={collabMice} roster={collabRoster} />}
+
+      {currentTab && externalConflictWarnings[currentTab.path] && (
+        <div role="alert" className="fixed bottom-8 left-1/2 -translate-x-1/2 z-50 w-[min(560px,calc(100vw-1.5rem))] px-3 py-2 rounded-lg border border-peach/40 bg-bg-elevated shadow-lg text-[12px] text-peach">
+          {externalConflictWarnings[currentTab.path]} Save manually to overwrite the disk version.
+        </div>
+      )}
 
       {autoFetchToast && (
         <div className="fixed bottom-8 right-3 z-50 w-[min(360px,calc(100vw-1.5rem))]">
