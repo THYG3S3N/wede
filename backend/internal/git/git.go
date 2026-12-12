@@ -45,6 +45,10 @@ func New(ws WorkspaceProvider) *Handler {
 }
 
 func (h *Handler) run(args ...string) (string, error) {
+	return h.runWithTrim(true, args...)
+}
+
+func (h *Handler) runWithTrim(trimOutput bool, args ...string) (string, error) {
 	dir := h.ws.Current()
 	if dir == "" {
 		return "", nil
@@ -52,7 +56,11 @@ func (h *Handler) run(args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+	output := string(out)
+	if trimOutput {
+		output = strings.TrimSpace(output)
+	}
+	return output, err
 }
 
 func (h *Handler) checkWorkspace(w http.ResponseWriter) bool {
@@ -131,7 +139,7 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := h.run("status", "--porcelain")
+	out, err := h.runWithTrim(false, "status", "--porcelain")
 	if err != nil {
 		// Not a git repo - that's fine, just return empty
 		json.NewEncoder(w).Encode(map[string]any{"branch": "", "files": []any{}, "isRepo": false})

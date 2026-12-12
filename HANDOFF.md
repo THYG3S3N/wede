@@ -5,3 +5,5 @@ Implemented “Open in Integrated Terminal” in the file explorer context menu 
 `useTerminals.ts` remains unchanged: its existing `addTerminal(name, initial)` is used to create the folder terminal and select it. `addTerminal` sets the new id as `activeId`; `TerminalPanel` renders the active terminal and focuses its terminal ref, so the existing terminal view gives the new terminal focus.
 
 Test status: not run, per request (no build, lint, or automated tests). Dependencies were not changed. No commit or push was made.
+
+Git status now receives untrimmed output from the existing Git runner so the leading porcelain status column is preserved; other `run()` calls retain their trimming behavior. The API contract and status parser are unchanged. No build, lint, automated tests, commit, or push was run.
