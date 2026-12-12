@@ -1601,6 +1601,7 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
   const [loading, setLoading]   = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [remoteOp, setRemoteOp] = useState('')
+  const remoteOpLock = useRef(false)
   const [remoteMsg, setRemoteMsg] = useState('')
   const [newBranch, setNewBranch] = useState('')
   const [showNewBranch, setShowNewBranch] = useState(false)
@@ -1610,13 +1611,15 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
   const [newRemoteUrl, setNewRemoteUrl]   = useState('')
   const [addingRemote, setAddingRemote]   = useState(false)
   const [mergingBranch, setMergingBranch] = useState<string | null>(null)
+  const refreshSequence = useRef(0)
 
   const showToast = useCallback((message: string, type: 'error' | 'success' = 'error') => {
     setToast({ message, type })
   }, [])
 
   const refresh = useCallback(async (quiet = false) => {
-    if (!visible) return
+    if (!visible) return false
+    const sequence = ++refreshSequence.current
     if (!quiet) setRefreshing(true)
     try {
       const [sRes, bRes, rRes, stRes] = await Promise.all([
@@ -1628,12 +1631,17 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
       const [sData, bData, rData, stData]: [GitStatus, GitBranchesResponse, GitRemotesResponse, GitStashesResponse] = await Promise.all([
         sRes.json(), bRes.json(), rRes.json(), stRes.json(),
       ])
+      if (sequence !== refreshSequence.current) return false
       setStatus(sData)
       setBranches(bData.branches || [])
       setRemotes(rData.remotes || [])
       setStashes(stData.stashes || [])
-    } catch { /* ignore */ }
-    setRefreshing(false)
+      return true
+    } catch {
+      return false
+    } finally {
+      if (sequence === refreshSequence.current) setRefreshing(false)
+    }
   }, [authFetch, visible])
 
   /* eslint-disable react-hooks/set-state-in-effect */
@@ -1757,7 +1765,8 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
 
 
   const runRemoteOp = async (op: string) => {
-    if (readOnly) return
+    if (readOnly || remoteOpLock.current) return
+    remoteOpLock.current = true
     setRemoteOp(op)
     setRemoteMsg('')
     try {
@@ -1769,15 +1778,17 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
       const data: ErrorResponse & { output?: string } = await res.json()
       if (data.error) {
         setRemoteMsg('Error: ' + data.error)
-        void refresh(true)
       } else {
         setRemoteMsg(data.output || op + ' successful')
-        void refresh(true)
       }
+      await refresh(true)
     } catch (e) {
       setRemoteMsg('Error: ' + (e instanceof Error ? e.message : undefined))
+      await refresh(true)
+    } finally {
+      remoteOpLock.current = false
+      setRemoteOp('')
     }
-    setRemoteOp('')
   }
 
   const handleCreateBranch = async (e: FormEvent) => {
@@ -1876,6 +1887,7 @@ export default function GitPanel({ authFetch, visible, readOnly = false, onOpenG
     <div className="h-full flex flex-col bg-bg-secondary overflow-hidden">
       <PanelHeader onRefresh={(quiet) => { void refresh(quiet) }} refreshing={refreshing} readOnly={readOnly}
         branch={status.branch} ahead={status.ahead} behind={status.behind}
+        onSyncAction={runRemoteOp} remoteBusy={!!remoteOp || remoteOpLock.current}
         section={section} setSection={setSection} onOpenGraph={onOpenGraph} />
 
       {/* Sub-view title (when not on the main Changes view) */}
@@ -2251,15 +2263,18 @@ interface PanelHeaderProps {
   branch?: string | null
   ahead?: number | null
   behind?: number | null
+  onSyncAction?: (op: string) => Promise<void>
+  remoteBusy?: boolean
   section?: string
   setSection?: (section: string) => void
   onOpenGraph?: () => void
 }
 
-function PanelHeader({ onRefresh, refreshing, readOnly, branch, ahead, behind, section, setSection, onOpenGraph }: PanelHeaderProps) {
+function PanelHeader({ onRefresh, refreshing, readOnly, branch, ahead, behind, onSyncAction, remoteBusy, section, setSection, onOpenGraph }: PanelHeaderProps) {
   const btn = 'p-1.5 rounded-md transition-colors shrink-0'
   const inactive = 'text-text-muted hover:text-text-primary hover:bg-bg-hover'
   return (
+    <>
     <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-border shrink-0">
       <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
         <span className="text-[11px] font-semibold text-text-secondary uppercase tracking-wider shrink-0">
@@ -2271,41 +2286,55 @@ function PanelHeader({ onRefresh, refreshing, readOnly, branch, ahead, behind, s
           </span>
         )}
       </div>
-      <div className="flex items-center gap-2 min-w-0 overflow-hidden">
-        {branch && (
-          <div className="flex items-center gap-1.5 min-w-0 text-[10px]" title={`Branch: ${branch}`}>
-            <GitBranch className="w-3 h-3 text-accent shrink-0" />
-            <span className="font-mono text-text-secondary truncate max-w-[100px]">{branch}</span>
-            {ahead == null || behind == null ? (
-              <span className="text-text-muted whitespace-nowrap">Sync status unavailable</span>
-            ) : ahead === 0 && behind === 0 ? (
-              <span className="text-text-muted whitespace-nowrap">Up to date</span>
-            ) : (
-              <span className="flex items-center gap-1 whitespace-nowrap">
-                {ahead > 0 && <span className="text-text-muted">↑ {ahead}</span>}
-                {behind > 0 && <span className="text-text-muted">↓ {behind}</span>}
-              </span>
-            )}
-          </div>
-        )}
-        <div className="flex items-center gap-0.5 shrink-0">
-          <button onClick={onOpenGraph} title="Open Git Graph" className={`${btn} ${inactive}`}>
-            <GitCommit className="w-3.5 h-3.5" />
-          </button>
-          <button onClick={() => setSection!(section === 'branches' ? 'changes' : 'branches')} title="Branches"
-            className={`${btn} ${section === 'branches' ? 'text-accent bg-accent/10' : inactive}`}>
-            <GitBranch className="w-3.5 h-3.5" />
-          </button>
-          <button onClick={() => setSection!(section === 'remotes' ? 'changes' : 'remotes')} title="Remotes"
-            className={`${btn} ${section === 'remotes' ? 'text-accent bg-accent/10' : inactive}`}>
-            <CloudDownload className="w-3.5 h-3.5" />
-          </button>
-          <button onClick={() => onRefresh(false)} title="Refresh"
-            className={`${btn} ${inactive} ${refreshing ? 'animate-spin' : ''}`}>
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-        </div>
+      <div className="flex items-center gap-0.5 shrink-0">
+        <button onClick={onOpenGraph} title="Open Git Graph" className={`${btn} ${inactive}`}>
+          <GitCommit className="w-[18px] h-[18px]" />
+        </button>
+        <button onClick={() => setSection!(section === 'branches' ? 'changes' : 'branches')} title="Branches"
+          className={`${btn} ${section === 'branches' ? 'text-accent bg-accent/10' : inactive}`}>
+          <GitBranch className="w-[18px] h-[18px]" />
+        </button>
+        <button onClick={() => setSection!(section === 'remotes' ? 'changes' : 'remotes')} title="Remotes"
+          className={`${btn} ${section === 'remotes' ? 'text-accent bg-accent/10' : inactive}`}>
+          <CloudDownload className="w-[18px] h-[18px]" />
+        </button>
+        <button onClick={() => onRefresh(false)} title="Refresh"
+          className={`${btn} ${inactive} ${refreshing ? 'animate-spin' : ''}`}>
+          <RefreshCw className="w-[18px] h-[18px]" />
+        </button>
       </div>
     </div>
+    {branch && (
+      <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 border-b border-border min-h-[44px] min-w-0">
+        <GitBranch className="w-4 h-4 text-accent shrink-0" />
+        <span className="font-mono text-[13px] text-text-secondary truncate min-w-0 flex-1 basis-[90px]" title={branch}>{branch}</span>
+        <div className="flex items-center gap-1 shrink-0">
+          {ahead == null || behind == null ? (
+            <span className="text-[13px] text-text-muted whitespace-nowrap">Sync status unavailable</span>
+          ) : ahead === 0 && behind === 0 ? (
+            <button type="button" onClick={() => { void onSyncAction?.('fetch') }} disabled={readOnly || remoteBusy}
+              className="min-h-[36px] px-2 flex items-center gap-1 rounded-md border border-green/25 bg-green/5 text-[13px] text-green hover:bg-green/10 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
+              <span>✓</span><span>Up to date</span>
+            </button>
+          ) : (
+            <>
+              {ahead > 0 && (
+                <button type="button" onClick={() => { void onSyncAction?.('push') }} disabled={readOnly || remoteBusy}
+                  className="min-h-[36px] px-2 flex items-center gap-1 rounded-md border border-border bg-bg-primary text-[13px] text-text-primary hover:bg-bg-hover disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
+                  <span>↑</span><span>Push</span><span>{ahead}</span>
+                </button>
+              )}
+              {behind > 0 && (
+                <button type="button" onClick={() => { void onSyncAction?.('pull') }} disabled={readOnly || remoteBusy}
+                  className="min-h-[36px] px-2 flex items-center gap-1 rounded-md border border-border bg-bg-primary text-[13px] text-text-primary hover:bg-bg-hover disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
+                  <span>↓</span><span>Pull</span><span>{behind}</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    )}
+    </>
   )
 }
