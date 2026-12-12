@@ -13,7 +13,7 @@ import Editor from './Editor'
 import EditorTabs from './EditorTabs'
 import TerminalPanel from './TerminalPanel'
 import GitPanels from './GitPanels'
-import { GitToast, gitErrorMessage, refreshGitStatus, type GitToastState } from './GitPanel'
+import { GitToast, gitErrorMessage, refreshGitStatus, type GitStatusSnapshot, type GitToastState } from './GitPanel'
 import { makeWsFetch } from '../lib/wsScope'
 import FolderPicker from './FolderPicker'
 import WorkspaceSwitcher from './WorkspaceSwitcher'
@@ -57,6 +57,14 @@ function colorFromName(name: string | null | undefined): string {
 
 let browserIdCounter = 0
 
+interface IDEGitStatus extends GitStatusSnapshot {
+  workspaceId: string | null
+  branch: string
+  files: unknown[]
+  ahead: number | null
+  behind: number | null
+}
+
 export interface IDEProps {
   token: string
   authFetch: AuthFetch
@@ -96,7 +104,27 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     return saved ? (normalizeTabIdentity({ path: saved }, workspaceId)?.path ?? null) : null
   })
   const [autoFetchToast, setAutoFetchToast] = useState<GitToastState | null>(null)
-  const [gitPanelRefreshKey, setGitPanelRefreshKey] = useState(0)
+  const [gitStatus, setGitStatus] = useState<IDEGitStatus>({ workspaceId, branch: '', files: [], ahead: null, behind: null })
+  const reportGitStatus = useCallback((wsId: string, status: GitStatusSnapshot) => {
+    if (wsId !== workspaceId) return
+    setGitStatus({
+      workspaceId: wsId,
+      branch: status.branch || '',
+      files: status.files || [],
+      ahead: status.ahead ?? null,
+      behind: status.behind ?? null,
+      isRepo: status.isRepo,
+    })
+  }, [workspaceId])
+  const activeGitStatus = gitStatus.workspaceId === workspaceId
+    ? gitStatus
+    : { workspaceId, branch: '', files: [], ahead: null, behind: null }
+  const gitChangeCount = activeGitStatus.files.length
+  const gitBadge = activeGitStatus.behind != null && activeGitStatus.behind > 0
+    ? { count: activeGitStatus.behind, color: 'orange' as const }
+    : activeGitStatus.ahead != null && activeGitStatus.ahead > 0
+      ? { count: activeGitStatus.ahead, color: 'green' as const }
+      : gitChangeCount > 0 ? { count: gitChangeCount, color: 'purple' as const } : undefined
   const autoFetchGeneration = useRef(0)
   const autoFetchInFlight = useRef(new Set<string>())
   const autoFetchWorkspace = useRef<string | null>(null)
@@ -118,6 +146,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         const status = await refreshGitStatus(wsFetch)
         if (generation !== autoFetchGeneration.current || wsId !== autoFetchWorkspace.current) return
         if (!status || typeof status.isRepo !== 'boolean') return
+        reportGitStatus(wsId, status)
         if (status.isRepo === false) return
 
         const remotesRes = await wsFetch('/api/git/remotes')
@@ -137,9 +166,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
 
         const updatedStatus = await refreshGitStatus(wsFetch)
         if (generation === autoFetchGeneration.current && wsId === autoFetchWorkspace.current) {
-          setGitBranch(updatedStatus.branch || '')
-          setGitChanges(updatedStatus.files?.length || 0)
-          setGitPanelRefreshKey((key) => key + 1)
+          reportGitStatus(wsId, updatedStatus)
         }
       } catch (e) {
         if (generation === autoFetchGeneration.current && wsId === autoFetchWorkspace.current) {
@@ -149,7 +176,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         autoFetchInFlight.current.delete(wsId)
       }
     })()
-  }, [authFetch, role, workspaceId])
+  }, [authFetch, reportGitStatus, role, workspaceId])
 
   // Collaboration presence: who else is in this workspace and what they're viewing.
   const { roster: collabRoster, setViewing: setCollabViewing, mice: collabMice, sendMouse, sendWindow, onWindow, sendTerminals, onTerminals } = useCollab(workspaceId, token, username)
@@ -312,8 +339,6 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
   const [terminalKey, setTerminalKey] = useState(0)
 
   // Status bar info
-  const [gitBranch, setGitBranch] = useState('')
-  const [gitChanges, setGitChanges] = useState(0)
   const [cursor, setCursor] = useState({ line: 1, col: 1 })
 
   const resizingRef = useRef<{ type: 'sidebar' | 'terminal' | 'settings', startX: number, startY: number } | null>(null)
@@ -365,17 +390,14 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       try {
         const wsFetch = wsId ? makeWsFetch(authFetch, wsId) : authFetch
         const data = await refreshGitStatus(wsFetch)
-        if (active) {
-          setGitBranch(data.branch || '')
-          setGitChanges(data.files?.length || 0)
-        }
+        if (active && wsId === workspaceId) reportGitStatus(wsId || '', data)
       } catch { /* ignore */ }
     }
     void fetchGit()
     // Fallback poll at 30 s — the SSE watcher below provides faster updates.
     const interval = setInterval(fetchGit, 30000)
     return () => { active = false; clearInterval(interval) }
-  }, [authFetch, workspaceId])
+  }, [authFetch, reportGitStatus, workspaceId])
 
   // ── File watching SSE — workspace change events ──
   // When the server detects a file change it sends {"type":"change"} which
@@ -400,9 +422,8 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             // Refresh git status badge.
             const wsFetch = workspaceId ? makeWsFetch(authFetch, workspaceId) : authFetch
             refreshGitStatus(wsFetch).then((data) => {
-              if (!active) return
-              setGitBranch(data.branch || '')
-              setGitChanges(data.files?.length || 0)
+              if (!active || !workspaceId) return
+              reportGitStatus(workspaceId, data)
             }).catch(() => {})
             // Signal explorer to reload.
             sseExplorerRefreshRef.current?.()
@@ -420,7 +441,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       active = false
       es?.close()
     }
-  }, [workspace, token, workspaceId]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [workspace, token, workspaceId, reportGitStatus]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Auto-save ──
   // After a configurable debounce (1.5 s by default) auto-save dirty tabs.
@@ -1049,7 +1070,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             </div>
           )}
           {mobilePanel === 'git' && (
-            <div className="h-full animate-fade-in"><GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} refreshKey={gitPanelRefreshKey} visible readOnly={role === 'viewer'} /></div>
+            <div className="h-full animate-fade-in"><GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} status={gitStatus} onStatusChange={reportGitStatus} visible readOnly={role === 'viewer'} /></div>
           )}
           {mobilePanel === 'settings' && (
             <div className="h-full animate-fade-in">
@@ -1074,7 +1095,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
 
         <MobileNav active={mobilePanel}
           onSelect={(id) => { if (id === 'menu') { setMobileMenu(true); return }; setMobilePanel(id as MobilePanel) }}
-          hasModified={hasModified} />
+          hasModified={hasModified} gitBadge={gitBadge} />
         {mobileMenu && <MobileMenuOverlay />}
         <QuickOpen visible={showQuickOpen} onClose={() => setShowQuickOpen(false)} authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} onOpenFile={openFile} />
         <CommandPalette
@@ -1228,7 +1249,8 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             icon={GitBranch}
             title="Source Control"
             active={sidebarTab === 'git' && showSidebar}
-            badge={gitChanges > 0 ? gitChanges : 0}
+            badge={gitBadge?.count}
+            badgeColor={gitBadge?.color}
             onClick={() => toggleSidebarTab('git')}
           />
           <ActivityBtn
@@ -1289,7 +1311,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
                   ))
                 }, 50)
               }} />}
-              {sidebarTab === 'git' && <GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} refreshKey={gitPanelRefreshKey} visible readOnly={role === 'viewer'} onOpenGraph={openGitGraph} />}
+              {sidebarTab === 'git' && <GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} status={gitStatus} onStatusChange={reportGitStatus} visible readOnly={role === 'viewer'} onOpenGraph={openGitGraph} />}
               {sidebarTab === 'chat' && <Chat workspaceId={workspaceId} workspaceName={(workspacesApi?.workspaces || []).find((w) => w.id === workspaceId)?.name} token={token} username={username} color={colorFromName(username)} />}
               {sidebarTab === 'api' && <ApiCollections api={apiClient} readOnly={role === 'viewer'} onOpenRequest={openApiClient} />}
               {sidebarTab === 'tasks' && <TasksPanel tasks={tasks} onRun={runTask} readOnly={role === 'viewer'} />}
@@ -1403,16 +1425,28 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       {/* ── Status bar ── */}
       <div className="flex items-center justify-between px-1 h-6 bg-status-bar border-t border-border text-status-text text-[11px] font-medium shrink-0 select-none">
         <div className="flex items-center">
-          {gitBranch && (
+          {activeGitStatus.branch && (
             <button onClick={() => toggleSidebarTab('git')}
               className="flex items-center gap-1 px-2 h-full hover:bg-bg-hover transition-colors rounded-sm">
               <GitBranch className="w-3 h-3" />
-              <span className="font-mono">{gitBranch}</span>
-              {gitChanges > 0 && (
+              <span className="font-mono">{activeGitStatus.branch}</span>
+              {gitChangeCount > 0 && (
                 <span className="ml-0.5 px-1 py-px rounded text-[10px] bg-yellow/15 text-yellow font-semibold">
-                  {gitChanges}
+                  {gitChangeCount}
                 </span>
               )}
+            </button>
+          )}
+          {activeGitStatus.ahead != null && activeGitStatus.ahead > 0 && (
+            <button onClick={() => toggleSidebarTab('git')} title={`${activeGitStatus.ahead} commits ready to Push`}
+              className="flex items-center gap-1 px-1.5 h-full hover:bg-bg-hover transition-colors rounded-sm text-green font-semibold">
+              <span>↑</span><span>{activeGitStatus.ahead}</span>
+            </button>
+          )}
+          {activeGitStatus.behind != null && activeGitStatus.behind > 0 && (
+            <button onClick={() => toggleSidebarTab('git')} title={`${activeGitStatus.behind} commits ready to Pull`}
+              className="flex items-center gap-1 px-1.5 h-full hover:bg-bg-hover transition-colors rounded-sm text-peach font-semibold">
+              <span>↓</span><span>{activeGitStatus.behind}</span>
             </button>
           )}
           {currentTab?.modified && currentTab.type !== 'browser' && (
@@ -1442,10 +1476,12 @@ interface ActivityBtnProps {
   title: string
   active: boolean
   badge?: number
+  badgeColor?: 'orange' | 'green' | 'purple'
   onClick: () => void
 }
 
-function ActivityBtn({ icon: Icon, title, active, badge, onClick }: ActivityBtnProps) {
+function ActivityBtn({ icon: Icon, title, active, badge, badgeColor, onClick }: ActivityBtnProps) {
+  const badgeClass = badgeColor === 'orange' ? 'bg-peach' : badgeColor === 'green' ? 'bg-green' : 'bg-mauve'
   return (
     <button
       onClick={onClick}
@@ -1461,7 +1497,7 @@ function ActivityBtn({ icon: Icon, title, active, badge, onClick }: ActivityBtnP
       )}
       <Icon className="w-4 h-4" />
       {(badge ?? 0) > 0 && (
-        <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-3.5 flex items-center justify-center rounded-full text-[9px] font-bold bg-accent text-white px-0.5 leading-none">
+        <span className={`absolute -top-0.5 -right-0.5 min-w-[14px] h-3.5 flex items-center justify-center rounded-full text-[9px] font-bold ${badgeClass} text-white px-0.5 leading-none`}>
           {(badge ?? 0) > 99 ? '99+' : badge}
         </span>
       )}

@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from 'react'
 import { ChevronRight, ChevronDown, GitBranch } from 'lucide-react'
-import GitPanel from './GitPanel'
+import GitPanel, { type GitStatusSnapshot } from './GitPanel'
 import { makeWsFetch } from '../lib/wsScope'
 import type { AuthFetch, WorkspaceSummary } from '../types'
 
@@ -16,12 +16,13 @@ interface GitPanelsProps {
   workspaces?: WorkspaceSummary[]
   visible: boolean
   workspaceId?: string | null
-  refreshKey?: number
+  status?: GitStatusSnapshot & { workspaceId: string | null }
+  onStatusChange?: (workspaceId: string, status: GitStatusSnapshot) => void
   readOnly?: boolean
   onOpenGraph?: () => void
 }
 
-export default function GitPanels({ authFetch, workspaces = [], workspaceId, refreshKey, visible, readOnly = false, onOpenGraph }: GitPanelsProps) {
+export default function GitPanels({ authFetch, workspaces = [], workspaceId, status, onStatusChange, visible, readOnly = false, onOpenGraph }: GitPanelsProps) {
   const roots: WorkspaceSummary[] = workspaces
   const activeWorkspaceId = workspaceId ?? roots[0]?.id ?? null
   const [expandedWorkspace, setExpandedWorkspace] = useState<string | null>(activeWorkspaceId)
@@ -31,14 +32,16 @@ export default function GitPanels({ authFetch, workspaces = [], workspaceId, ref
   }, [activeWorkspaceId])
 
   if (roots.length === 0) {
-    return <GitPanel authFetch={authFetch} visible={visible} readOnly={readOnly} onOpenGraph={onOpenGraph} />
+    return <GitPanel authFetch={authFetch} visible={visible} readOnly={readOnly}
+      externalStatus={status?.workspaceId === workspaceId ? status : undefined}
+      onStatusChange={(nextStatus) => { if (workspaceId) onStatusChange?.(workspaceId, nextStatus) }} onOpenGraph={onOpenGraph} />
   }
-
   return (
     <div className="h-full flex flex-col bg-bg-secondary overflow-hidden">
       <div className="flex-1 overflow-y-auto min-h-0">
         {roots.map((ws) => (
-          <RepoSection key={ws.id} ws={ws} authFetch={authFetch} parentVisible={visible} readOnly={readOnly} refreshKey={refreshKey}
+          <RepoSection key={ws.id} ws={ws} authFetch={authFetch} parentVisible={visible} readOnly={readOnly}
+            externalStatus={status?.workspaceId === ws.id ? status : undefined} onStatusChange={onStatusChange}
             active={ws.id === activeWorkspaceId} open={expandedWorkspace === ws.id}
             onToggle={() => setExpandedWorkspace((current) => current === ws.id ? null : ws.id)} onOpenGraph={onOpenGraph} />
         ))}
@@ -52,14 +55,15 @@ interface RepoSectionProps {
   authFetch: AuthFetch
   parentVisible: boolean
   readOnly: boolean
-  refreshKey?: number
+  externalStatus?: GitStatusSnapshot & { workspaceId: string | null }
+  onStatusChange?: (workspaceId: string, status: GitStatusSnapshot) => void
   active: boolean
   open: boolean
   onToggle: () => void
   onOpenGraph?: () => void
 }
 
-function RepoSection({ ws, authFetch, parentVisible, readOnly, refreshKey, active, open, onToggle, onOpenGraph }: RepoSectionProps) {
+function RepoSection({ ws, authFetch, parentVisible, readOnly, externalStatus, onStatusChange, active, open, onToggle, onOpenGraph }: RepoSectionProps) {
 
   // Pin every /api/git|files/... call this GitPanel makes to this workspace.
   const wsFetch = useMemo(() => makeWsFetch(authFetch, ws.id), [authFetch, ws.id])
@@ -76,7 +80,8 @@ function RepoSection({ ws, authFetch, parentVisible, readOnly, refreshKey, activ
       {open && (
         // Bounded height so several repos share the sidebar without one dominating.
         <div className="max-h-[60vh] overflow-hidden flex flex-col">
-          <GitPanel authFetch={wsFetch} visible={parentVisible && open} readOnly={readOnly} refreshKey={active ? refreshKey : undefined} onOpenGraph={onOpenGraph} />
+          <GitPanel authFetch={wsFetch} visible={parentVisible && open} readOnly={readOnly}
+            externalStatus={externalStatus} onStatusChange={(status) => onStatusChange?.(ws.id, status)} onOpenGraph={onOpenGraph} />
         </div>
       )}
     </div>

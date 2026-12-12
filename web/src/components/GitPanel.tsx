@@ -114,6 +114,8 @@ export interface GitStatusSnapshot {
   branch?: string
   files?: unknown[]
   isRepo?: boolean
+  ahead?: number | null
+  behind?: number | null
 }
 
 export async function refreshGitStatus(authFetch: AuthFetch): Promise<GitStatusSnapshot> {
@@ -1576,7 +1578,8 @@ export interface GitPanelProps {
   authFetch: AuthFetch
   visible: boolean
   readOnly?: boolean
-  refreshKey?: number
+  externalStatus?: GitStatusSnapshot
+  onStatusChange?: (status: GitStatusSnapshot) => void
   onOpenGraph?: () => void
 }
 
@@ -1592,7 +1595,7 @@ interface GitStashesResponse {
   stashes?: GitStash[]
 }
 
-export default function GitPanel({ authFetch, visible, readOnly = false, refreshKey, onOpenGraph }: GitPanelProps) {
+export default function GitPanel({ authFetch, visible, readOnly = false, externalStatus, onStatusChange, onOpenGraph }: GitPanelProps) {
   const [status, setStatus]     = useState<GitStatus>({ branch: '', files: [], isRepo: true, ahead: null, behind: null })
   const [branches, setBranches] = useState<GitBranchInfo[]>([])
   const [remotes, setRemotes]   = useState<GitRemote[]>([])
@@ -1613,7 +1616,8 @@ export default function GitPanel({ authFetch, visible, readOnly = false, refresh
   const [addingRemote, setAddingRemote]   = useState(false)
   const [mergingBranch, setMergingBranch] = useState<string | null>(null)
   const refreshSequence = useRef(0)
-  const lastRefreshKey = useRef(refreshKey)
+  const onStatusChangeRef = useRef(onStatusChange)
+  onStatusChangeRef.current = onStatusChange
 
   const showToast = useCallback((message: string, type: 'error' | 'success' = 'error') => {
     setToast({ message, type })
@@ -1635,6 +1639,7 @@ export default function GitPanel({ authFetch, visible, readOnly = false, refresh
       ])
       if (sequence !== refreshSequence.current) return false
       setStatus(sData)
+      onStatusChangeRef.current?.(sData)
       setBranches(bData.branches || [])
       setRemotes(rData.remotes || [])
       setStashes(stData.stashes || [])
@@ -1651,11 +1656,15 @@ export default function GitPanel({ authFetch, visible, readOnly = false, refresh
   /* eslint-enable react-hooks/set-state-in-effect */
 
   useEffect(() => {
-    if (refreshKey !== undefined && lastRefreshKey.current !== refreshKey) {
-      lastRefreshKey.current = refreshKey
-      void refresh(true)
-    }
-  }, [refresh, refreshKey])
+    if (!externalStatus) return
+    setStatus({
+      branch: externalStatus.branch || '',
+      files: (externalStatus.files || []) as GitStatusFile[],
+      isRepo: externalStatus.isRepo,
+      ahead: externalStatus.ahead ?? null,
+      behind: externalStatus.behind ?? null,
+    })
+  }, [externalStatus])
 
   // handleStage/handleUnstage/handleStageAll/handleUnstageAll previously had
   // no try/catch, unlike handleDiscard/handleMergeBranch right below them — a
