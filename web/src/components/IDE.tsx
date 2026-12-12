@@ -13,6 +13,8 @@ import Editor from './Editor'
 import EditorTabs from './EditorTabs'
 import TerminalPanel from './TerminalPanel'
 import GitPanels from './GitPanels'
+import { GitToast, gitErrorMessage, refreshGitStatus, type GitToastState } from './GitPanel'
+import { makeWsFetch } from '../lib/wsScope'
 import FolderPicker from './FolderPicker'
 import WorkspaceSwitcher from './WorkspaceSwitcher'
 import PresenceRoster from './PresenceRoster'
@@ -93,6 +95,59 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     const saved = localStorage.getItem('wede_activeTab')
     return saved ? (normalizeTabIdentity({ path: saved }, workspaceId)?.path ?? null) : null
   })
+  const [autoFetchToast, setAutoFetchToast] = useState<GitToastState | null>(null)
+  const autoFetchGeneration = useRef(0)
+  const autoFetchInFlight = useRef(new Set<string>())
+  const autoFetchWorkspace = useRef<string | null>(null)
+  if (autoFetchWorkspace.current !== workspaceId) {
+    autoFetchWorkspace.current = workspaceId
+    autoFetchGeneration.current += 1
+  }
+
+  useEffect(() => {
+    if (!workspaceId || role === 'viewer') return
+    const wsId = workspaceId
+    const generation = autoFetchGeneration.current
+    if (autoFetchInFlight.current.has(wsId)) return
+    autoFetchInFlight.current.add(wsId)
+    const wsFetch = makeWsFetch(authFetch, wsId)
+
+    void (async () => {
+      try {
+        const status = await refreshGitStatus(wsFetch)
+        if (generation !== autoFetchGeneration.current || wsId !== autoFetchWorkspace.current) return
+        if (!status || typeof status.isRepo !== 'boolean') return
+        if (status.isRepo === false) return
+
+        const remotesRes = await wsFetch('/api/git/remotes')
+        if (!remotesRes.ok) throw new Error('Remote status unavailable')
+        const remotesData: { remotes?: unknown[] } = await remotesRes.json()
+        if (generation !== autoFetchGeneration.current || wsId !== autoFetchWorkspace.current) return
+        if (!Array.isArray(remotesData.remotes) || remotesData.remotes.length === 0) return
+
+        const fetchRes = await wsFetch('/api/git/fetch', { method: 'POST' })
+        const fetchData: { error?: string } = await fetchRes.json()
+        if (!fetchRes.ok || fetchData.error) {
+          if (generation === autoFetchGeneration.current && wsId === autoFetchWorkspace.current) {
+            setAutoFetchToast({ message: fetchData.error || 'Fetch failed', type: 'error' })
+          }
+          return
+        }
+
+        const updatedStatus = await refreshGitStatus(wsFetch)
+        if (generation === autoFetchGeneration.current && wsId === autoFetchWorkspace.current) {
+          setGitBranch(updatedStatus.branch || '')
+          setGitChanges(updatedStatus.files?.length || 0)
+        }
+      } catch (e) {
+        if (generation === autoFetchGeneration.current && wsId === autoFetchWorkspace.current) {
+          setAutoFetchToast({ message: gitErrorMessage(e, 'Fetch failed'), type: 'error' })
+        }
+      } finally {
+        autoFetchInFlight.current.delete(wsId)
+      }
+    })()
+  }, [authFetch, role, workspaceId])
 
   // Collaboration presence: who else is in this workspace and what they're viewing.
   const { roster: collabRoster, setViewing: setCollabViewing, mice: collabMice, sendMouse, sendWindow, onWindow, sendTerminals, onTerminals } = useCollab(workspaceId, token, username)
@@ -303,10 +358,11 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
   // Fetch git branch + change count for status bar
   useEffect(() => {
     let active = true
+    const wsId = workspaceId
     const fetchGit = async () => {
       try {
-        const res = await authFetch('/api/git/status')
-        const data: { branch?: string, files?: unknown[] } = await res.json()
+        const wsFetch = wsId ? makeWsFetch(authFetch, wsId) : authFetch
+        const data = await refreshGitStatus(wsFetch)
         if (active) {
           setGitBranch(data.branch || '')
           setGitChanges(data.files?.length || 0)
@@ -317,7 +373,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     // Fallback poll at 30 s — the SSE watcher below provides faster updates.
     const interval = setInterval(fetchGit, 30000)
     return () => { active = false; clearInterval(interval) }
-  }, [authFetch, workspace])
+  }, [authFetch, workspaceId])
 
   // ── File watching SSE — workspace change events ──
   // When the server detects a file change it sends {"type":"change"} which
@@ -340,7 +396,9 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
           const msg: { type?: string } = JSON.parse(e.data)
           if (msg.type === 'change') {
             // Refresh git status badge.
-            authFetch('/api/git/status').then(r => r.json()).then((data: { branch?: string, files?: unknown[] }) => {
+            const wsFetch = workspaceId ? makeWsFetch(authFetch, workspaceId) : authFetch
+            refreshGitStatus(wsFetch).then((data) => {
+              if (!active) return
               setGitBranch(data.branch || '')
               setGitChanges(data.files?.length || 0)
             }).catch(() => {})
@@ -989,7 +1047,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             </div>
           )}
           {mobilePanel === 'git' && (
-            <div className="h-full animate-fade-in"><GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} visible readOnly={role === 'viewer'} /></div>
+            <div className="h-full animate-fade-in"><GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} visible readOnly={role === 'viewer'} /></div>
           )}
           {mobilePanel === 'settings' && (
             <div className="h-full animate-fade-in">
@@ -1229,7 +1287,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
                   ))
                 }, 50)
               }} />}
-              {sidebarTab === 'git' && <GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} visible readOnly={role === 'viewer'} onOpenGraph={openGitGraph} />}
+              {sidebarTab === 'git' && <GitPanels authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} visible readOnly={role === 'viewer'} onOpenGraph={openGitGraph} />}
               {sidebarTab === 'chat' && <Chat workspaceId={workspaceId} workspaceName={(workspacesApi?.workspaces || []).find((w) => w.id === workspaceId)?.name} token={token} username={username} color={colorFromName(username)} />}
               {sidebarTab === 'api' && <ApiCollections api={apiClient} readOnly={role === 'viewer'} onOpenRequest={openApiClient} />}
               {sidebarTab === 'tasks' && <TasksPanel tasks={tasks} onRun={runTask} readOnly={role === 'viewer'} />}
@@ -1333,6 +1391,12 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
 
       {/* Collaborators' live mouse cursors */}
       {shareCursors && <RemoteCursors mice={collabMice} roster={collabRoster} />}
+
+      {autoFetchToast && (
+        <div className="fixed bottom-8 right-3 z-50 w-[min(360px,calc(100vw-1.5rem))]">
+          <GitToast message={autoFetchToast.message} type={autoFetchToast.type} onDismiss={() => setAutoFetchToast(null)} />
+        </div>
+      )}
 
       {/* ── Status bar ── */}
       <div className="flex items-center justify-between px-1 h-6 bg-status-bar border-t border-border text-status-text text-[11px] font-medium shrink-0 select-none">

@@ -108,6 +108,19 @@ interface ToastState {
   type: 'error' | 'success'
 }
 
+export type GitToastState = ToastState
+
+export interface GitStatusSnapshot {
+  branch?: string
+  files?: unknown[]
+  isRepo?: boolean
+}
+
+export async function refreshGitStatus(authFetch: AuthFetch): Promise<GitStatusSnapshot> {
+  const res = await authFetch('/api/git/status')
+  return res.json() as Promise<GitStatusSnapshot>
+}
+
 type GitFileStatus = 'modified' | 'added' | 'deleted' | 'untracked' | 'copied' | 'renamed' | 'conflict'
 
 interface DiffFileSummary {
@@ -835,7 +848,7 @@ function FileBadge({ status }: { status: GitFileStatus }) {
    Toast notification (lightweight, inline)
 ═══════════════════════════════════════════════════ */
 
-function Toast({ message, type, onDismiss }: ToastState & { onDismiss: () => void }) {
+export function GitToast({ message, type, onDismiss }: ToastState & { onDismiss: () => void }) {
   useEffect(() => {
     const t = setTimeout(onDismiss, 4000)
     return () => clearTimeout(t)
@@ -854,6 +867,10 @@ function Toast({ message, type, onDismiss }: ToastState & { onDismiss: () => voi
       </button>
     </div>
   )
+}
+
+export function gitErrorMessage(e: unknown, fallback: string): string {
+  return errMessage(e, fallback)
 }
 
 /* ═══════════════════════════════════════════════════
@@ -1559,8 +1576,6 @@ export interface GitPanelProps {
   authFetch: AuthFetch
   visible: boolean
   readOnly?: boolean
-  workspaceId?: string | null
-  autoFetchEnabled?: boolean
   onOpenGraph?: () => void
 }
 
@@ -1576,7 +1591,7 @@ interface GitStashesResponse {
   stashes?: GitStash[]
 }
 
-export default function GitPanel({ authFetch, visible, readOnly = false, workspaceId, autoFetchEnabled = true, onOpenGraph }: GitPanelProps) {
+export default function GitPanel({ authFetch, visible, readOnly = false, onOpenGraph }: GitPanelProps) {
   const [status, setStatus]     = useState<GitStatus>({ branch: '', files: [], isRepo: true, ahead: null, behind: null })
   const [branches, setBranches] = useState<GitBranchInfo[]>([])
   const [remotes, setRemotes]   = useState<GitRemote[]>([])
@@ -1595,8 +1610,6 @@ export default function GitPanel({ authFetch, visible, readOnly = false, workspa
   const [newRemoteUrl, setNewRemoteUrl]   = useState('')
   const [addingRemote, setAddingRemote]   = useState(false)
   const [mergingBranch, setMergingBranch] = useState<string | null>(null)
-  const autoFetchStarted = useRef(new Set<string>())
-  const autoFetchInFlight = useRef(new Set<string>())
 
   const showToast = useCallback((message: string, type: 'error' | 'success' = 'error') => {
     setToast({ message, type })
@@ -1626,34 +1639,6 @@ export default function GitPanel({ authFetch, visible, readOnly = false, workspa
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => { void refresh(true) }, [refresh])
   /* eslint-enable react-hooks/set-state-in-effect */
-
-  useEffect(() => {
-    if (!autoFetchEnabled || !workspaceId || !visible || !status.isRepo || remotes.length === 0) return
-    if (autoFetchStarted.current.has(workspaceId) || autoFetchInFlight.current.has(workspaceId)) return
-
-    autoFetchStarted.current.add(workspaceId)
-    autoFetchInFlight.current.add(workspaceId)
-    void (async () => {
-      try {
-        const remote = remotes[0]?.name
-        if (!remote) return
-        const res = await authFetch('/api/git/fetch', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ remote }),
-        })
-        const data: ErrorResponse & { output?: string } = await res.json()
-        if (!res.ok || data.error) {
-          showToast(data.error || 'Fetch failed', 'error')
-        } else {
-          await refresh(true)
-        }
-      } catch (e) {
-        showToast(errMessage(e, 'Fetch failed'), 'error')
-      } finally {
-        autoFetchInFlight.current.delete(workspaceId)
-      }
-    })()
-  }, [authFetch, autoFetchEnabled, refresh, remotes, showToast, status.isRepo, visible, workspaceId])
 
   // handleStage/handleUnstage/handleStageAll/handleUnstageAll previously had
   // no try/catch, unlike handleDiscard/handleMergeBranch right below them — a
@@ -1905,7 +1890,7 @@ export default function GitPanel({ authFetch, visible, readOnly = false, workspa
 
       {/* Toast */}
       {toast && (
-        <Toast message={toast.message} type={toast.type} onDismiss={() => setToast(null)} />
+        <GitToast message={toast.message} type={toast.type} onDismiss={() => setToast(null)} />
       )}
 
       {/* Panel content */}

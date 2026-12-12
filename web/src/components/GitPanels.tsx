@@ -17,14 +17,13 @@ interface GitPanelsProps {
   visible: boolean
   readOnly?: boolean
   onOpenGraph?: () => void
-  workspaceId?: string | null
 }
 
-export default function GitPanels({ authFetch, workspaces = [], visible, readOnly = false, onOpenGraph, workspaceId }: GitPanelsProps) {
-  const roots: WorkspaceSummary[] = workspaces.length ? workspaces : (workspaceId ? [{ id: workspaceId, name: '' }] : [])
+export default function GitPanels({ authFetch, workspaces = [], visible, readOnly = false, onOpenGraph }: GitPanelsProps) {
+  const roots: WorkspaceSummary[] = workspaces
 
   if (roots.length <= 1) {
-    return <GitPanel authFetch={authFetch} visible={visible} readOnly={readOnly} workspaceId={workspaceId ?? roots[0]?.id} onOpenGraph={onOpenGraph} />
+    return <GitPanel authFetch={authFetch} visible={visible} readOnly={readOnly} onOpenGraph={onOpenGraph} />
   }
 
   return (
@@ -61,13 +60,12 @@ function RepoSection({ ws, authFetch, parentVisible, readOnly, onOpenGraph }: Re
         <GitBranch className="w-3 h-3 text-text-muted shrink-0" />
         <span className="text-[11px] font-bold uppercase tracking-wide text-text-secondary truncate" title={ws.root}>{ws.name}</span>
       </button>
-      {
-        // Keep the panel mounted while collapsed so workspace-scoped Auto Fetch
-        // does not depend on which repository sections happen to be open.
-        <div className={`max-h-[60vh] overflow-hidden flex flex-col ${open ? '' : 'hidden'}`}>
-          <GitPanel authFetch={wsFetch} visible={parentVisible} readOnly={readOnly} workspaceId={ws.id} autoFetchEnabled={ws.id === workspaceId} onOpenGraph={onOpenGraph} />
+      {open && (
+        // Bounded height so several repos share the sidebar without one dominating.
+        <div className="max-h-[60vh] overflow-hidden flex flex-col">
+          <GitPanel authFetch={wsFetch} visible={parentVisible && open} readOnly={readOnly} onOpenGraph={onOpenGraph} />
         </div>
-      }
+      )}
     </div>
   )
 }
