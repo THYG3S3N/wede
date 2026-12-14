@@ -29,6 +29,16 @@ interface ContextMenuItem {
   separator?: boolean
 }
 
+async function ensureMutationOk(response: Response): Promise<void> {
+  if (response.ok) return
+  let message = `Request failed (${response.status})`
+  try {
+    const data: { error?: string } = await response.json()
+    if (data.error) message = data.error
+  } catch { /* use the HTTP status when the server does not return JSON */ }
+  throw new Error(message)
+}
+
 /* ── File type icon colours (VS Code style) ── */
 const EXT_ICON: Record<string, { color: string; label: string }> = {
   js:         { color: '#f7df1e', label: 'JS' },
@@ -464,12 +474,13 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     if (!newName.trim()) return
     const base = focusedDir ? `${focusedDir}/` : ''
     try {
-      await wsFetch('/api/files/create', {
+      const res = await wsFetch('/api/files/create', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: base + newName, isDir: showNew === 'folder' }),
       })
-    } catch {
-      alert(`Failed to create ${showNew === 'folder' ? 'folder' : 'file'} — check your connection and try again.`)
+      await ensureMutationOk(res)
+    } catch (error) {
+      alert(`Failed to create ${showNew === 'folder' ? 'folder' : 'file'}: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
       return
     }
     setShowNew(null); setNewName(''); void loadRoot()
@@ -480,12 +491,15 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     const name = clipboard.path.split('/').pop()
     const dest = targetDir ? `${targetDir}/${name}` : name
     try {
-      await wsFetch('/api/files/copy', {
+      const res = await wsFetch('/api/files/copy', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ src: clipboard.path, dst: dest }),
       })
+      await ensureMutationOk(res)
       void loadRoot()
-    } catch { /* ignore */ }
+    } catch (error) {
+      alert(`Failed to copy: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
+    }
   }
 
   const handleDelete = (path: string) => setConfirmDelete(path)
@@ -495,9 +509,10 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     const path = confirmDelete
     setConfirmDelete(null)
     try {
-      await wsFetch(`/api/files/delete?path=${encodeURIComponent(path)}`, { method: 'DELETE' })
-    } catch {
-      alert('Failed to delete — check your connection and try again.')
+      const res = await wsFetch(`/api/files/delete?path=${encodeURIComponent(path)}`, { method: 'DELETE' })
+      await ensureMutationOk(res)
+    } catch (error) {
+      alert(`Failed to delete: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
       return
     }
     void loadRoot()
@@ -514,12 +529,13 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     const dir = renaming.includes('/') ? renaming.slice(0, renaming.lastIndexOf('/')) : ''
     const newPath = dir ? `${dir}/${renameName}` : renameName
     try {
-      await wsFetch('/api/files/rename', {
+      const res = await wsFetch('/api/files/rename', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ oldPath: renaming, newPath }),
       })
-    } catch {
-      alert('Failed to rename — check your connection and try again.')
+      await ensureMutationOk(res)
+    } catch (error) {
+      alert(`Failed to rename: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
       return
     }
     setRenaming(null); setRenameName(''); void loadRoot()

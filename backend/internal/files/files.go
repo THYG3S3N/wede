@@ -3,6 +3,7 @@ package files
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -357,11 +358,20 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		err = os.MkdirAll(full, 0755)
 	} else {
 		dir := filepath.Dir(full)
-		os.MkdirAll(dir, 0755)
-		err = os.WriteFile(full, []byte{}, 0644)
+		if err = os.MkdirAll(dir, 0755); err == nil {
+			var file *os.File
+			file, err = os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+			if err == nil {
+				err = file.Close()
+			}
 	}
 
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]string{"error": "file already exists"})
+			return
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
