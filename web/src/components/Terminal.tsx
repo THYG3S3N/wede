@@ -1,7 +1,8 @@
-import { useEffect, useRef, useImperativeHandle, forwardRef } from 'react'
+import { useEffect, useRef, useImperativeHandle, useState, forwardRef } from 'react'
 import { Terminal as XTerminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
+import { Check, Copy } from 'lucide-react'
 import type { TerminalHandle } from '../types'
 
 interface TerminalProps {
@@ -17,6 +18,9 @@ interface TerminalProps {
 }
 
 export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ token, workspaceId, sessionId, visible, terminalTheme, fontSize = 13, initialCommand, onInitialRun, onTitle }, ref) {
+  const [hasSelection, setHasSelection] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [copyError, setCopyError] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<XTerminal | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
@@ -26,6 +30,8 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
   const lifecycleRef = useRef(0)
   const initialSentRef = useRef(false)
   const initialCommandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copyErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Keep the latest onTitle callback in a ref so the PTY title handler (wired once
   // in the setup effect below) always calls the current one without re-running setup.
   const onTitleRef = useRef(onTitle)
@@ -73,6 +79,16 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
 
     fitRef.current = fitAddon
     termRef.current = term
+
+    const selectionDisposable = term.onSelectionChange(() => {
+      setHasSelection(term.hasSelection())
+      setCopied(false)
+      setCopyError(false)
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+      if (copyErrorTimerRef.current) clearTimeout(copyErrorTimerRef.current)
+      copiedTimerRef.current = null
+      copyErrorTimerRef.current = null
+    })
 
     // The PTY can self-name via an OSC 0/1/2 title escape (as macOS/Linux shells
     // do); surface it so the tab can auto-name itself.
@@ -188,7 +204,12 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
       lifecycleRef.current++
       if (reconnectRef.current) clearTimeout(reconnectRef.current)
       if (initialCommandTimerRef.current) clearTimeout(initialCommandTimerRef.current)
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+      if (copyErrorTimerRef.current) clearTimeout(copyErrorTimerRef.current)
+      selectionDisposable.dispose()
       initialCommandTimerRef.current = null
+      copiedTimerRef.current = null
+      copyErrorTimerRef.current = null
       ro.disconnect()
       if (wsRef.current) { wsRef.current.onclose = null; wsRef.current.close() }
       term.dispose()
@@ -197,6 +218,23 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
       fitRef.current = null
     }
   }, [token, sessionId, workspaceId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const copySelection = async () => {
+    const selection = termRef.current?.getSelection()
+    if (!termRef.current?.hasSelection() || !selection) return
+    try {
+      await navigator.clipboard.writeText(selection)
+      setCopied(true)
+      setCopyError(false)
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = setTimeout(() => { setCopied(false); copiedTimerRef.current = null }, 1500)
+    } catch {
+      setCopied(false)
+      setCopyError(true)
+      if (copyErrorTimerRef.current) clearTimeout(copyErrorTimerRef.current)
+      copyErrorTimerRef.current = setTimeout(() => { setCopyError(false); copyErrorTimerRef.current = null }, 2500)
+    }
+  }
 
   useEffect(() => {
     if (termRef.current && fontSize) termRef.current.options.fontSize = fontSize
@@ -220,5 +258,25 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
     }
   }, [visible])
 
-  return <div ref={containerRef} className="h-full w-full" style={{ display: visible ? 'block' : 'none' }} />
+  return (
+    <div className="relative h-full w-full" style={{ display: visible ? 'block' : 'none' }}>
+      <div ref={containerRef} className="h-full w-full" />
+      {hasSelection && (
+        <div className="absolute top-2 right-2 z-10 flex items-center gap-1">
+          {copyError && <span role="status" className="rounded bg-bg-secondary/95 px-1.5 py-1 text-[10px] text-red">Copy failed</span>}
+          <button
+            type="button"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => { void copySelection() }}
+            className={`flex items-center gap-1 rounded px-1.5 py-1 text-[10px] transition-colors ${copied ? 'text-green bg-bg-secondary/95' : 'text-text-muted bg-bg-secondary/90 hover:text-text-primary hover:bg-bg-hover'}`}
+            aria-label={copied ? 'Copied' : 'Copy selection'}
+            title={copyError ? 'Copy failed' : copied ? 'Copied' : 'Copy selection'}
+          >
+            {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+        </div>
+      )}
+    </div>
+  )
 })

@@ -6,11 +6,11 @@ FileExplorer renders workspace-scoped file trees with lazy directory loading, ex
 
 The explorer uses the existing workspace-scoped API and refresh flow. Tree refreshes are sequence-guarded, reload the root and expanded directories, preserve valid expansion and selection, and remap paths after moves. Existing collision checks and backend path/security validation remain in place.
 
-The IDE includes workspace-aware Git status/actions, editor tabs with external-change conflict handling, integrated terminals, and LSP/DAP connections. Workspace switching keeps per-workspace terminal state and scoped API access.
+The IDE includes workspace-aware Git status/actions, editor tabs with external-change conflict handling, integrated terminals, and LSP/DAP connections. Terminal selections have a small contextual Copy button that preserves the selection, reports copy success or failure, and cleans up its selection listener and feedback timers when unmounted. Workspace switching keeps per-workspace terminal state and scoped API access.
 
 ## Decisions
 
-No new endpoints, dependencies, or files were introduced for the explorer changes. Existing ContextMenu, InlineInput, scoped fetch, mutation checks, refresh, and drag payload validation are reused. Drag-and-drop is restricted to the source workspace and validated against current tree paths and destinations.
+No new endpoints, dependencies, or files were introduced for the explorer or terminal copy changes. Existing ContextMenu, InlineInput, scoped fetch, mutation checks, refresh, and drag payload validation are reused. Drag-and-drop is restricted to the source workspace and validated against current tree paths and destinations. Terminal copying uses xterm's selection APIs and `navigator.clipboard.writeText`; Ctrl+C remains handled by xterm for interrupting terminal processes.
 
 ## Test status
 
