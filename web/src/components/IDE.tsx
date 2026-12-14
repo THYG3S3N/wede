@@ -443,6 +443,68 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     })
   }, [])
 
+  const cancelAutoSaveForPaths = useCallback((paths: Set<string>) => {
+    if (autoSaveTabPathRef.current && paths.has(autoSaveTabPathRef.current)) {
+      clearTimeout(autoSaveTimerRef.current)
+      autoSaveTimerRef.current = undefined
+      autoSaveTabPathRef.current = null
+      setAutoSaveStatus('')
+    }
+  }, [])
+
+  const handleExplorerDelete = useCallback((wsId: string, rel: string) => {
+    const affected = tabsRef.current.filter((tab) => tab.workspaceId === wsId &&
+      (tab.rel === rel || tab.rel?.startsWith(`${rel}/`)))
+    return affected.some((tab) => tab.modified || tab.content !== tab.originalContent)
+  }, [])
+
+  const handleExplorerDeleted = useCallback((wsId: string, rel: string) => {
+    const keys = new Set(tabsRef.current.filter((tab) => tab.workspaceId === wsId &&
+      (tab.rel === rel || tab.rel?.startsWith(`${rel}/`))).map((tab) => tab.path))
+    cancelAutoSaveForPaths(keys)
+    setTabs((prev) => prev.filter((tab) => !keys.has(tab.path)))
+    setActiveTab((current) => current && keys.has(current) ? null : current)
+    setExternalConflictWarnings((prev) => {
+      const next = { ...prev }
+      keys.forEach((key) => delete next[key])
+      return next
+    })
+    keys.forEach((key) => {
+      pendingExternalReadsRef.current.delete(key)
+      externalReadInFlightRef.current.delete(key)
+      fileWriteCountsRef.current.delete(key)
+    })
+  }, [cancelAutoSaveForPaths])
+
+  const handleExplorerRenamed = useCallback((wsId: string, oldRel: string, newRel: string) => {
+    const affected = tabsRef.current.filter((tab) => tab.workspaceId === wsId &&
+      (tab.rel === oldRel || tab.rel?.startsWith(`${oldRel}/`)))
+    const remap = (rel: string) => `${newRel}${rel.slice(oldRel.length)}`
+    const oldKeys = new Set(affected.map((tab) => tab.path))
+    cancelAutoSaveForPaths(oldKeys)
+    const keyMap = new Map(affected.map((tab) => [tab.path, fileKey(wsId, remap(tab.rel || ''))]))
+    setTabs((prev) => prev.map((tab) => {
+      const path = keyMap.get(tab.path)
+      if (!path) return tab
+      const rel = remap(tab.rel || '')
+      return { ...tab, path, rel, name: rel.split('/').pop() || rel }
+    }))
+    setActiveTab((current) => current ? keyMap.get(current) || current : current)
+    setExternalConflictWarnings((prev) => {
+      const next = { ...prev }
+      for (const [oldKey, newKey] of keyMap) {
+        if (next[oldKey]) { next[newKey] = next[oldKey]; delete next[oldKey] }
+      }
+      return next
+    })
+    for (const [oldKey, newKey] of keyMap) {
+      if (pendingExternalReadsRef.current.delete(oldKey)) pendingExternalReadsRef.current.add(newKey)
+      if (externalReadInFlightRef.current.delete(oldKey)) externalReadInFlightRef.current.add(newKey)
+      const count = fileWriteCountsRef.current.get(oldKey)
+      if (count) { fileWriteCountsRef.current.delete(oldKey); fileWriteCountsRef.current.set(newKey, count) }
+    }
+  }, [cancelAutoSaveForPaths])
+
   const writeFileContent = useCallback(async (tab: Tab, content: string) => {
     beginFileWrite(tab.path)
     try {
@@ -484,7 +546,24 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       externalReadInFlightRef.current.add(key)
       try {
         const res = await authFetch(workspaceUrl(wsId, `/files/read?path=${encodeURIComponent(snapshot.rel || '')}`))
-        if (!res.ok) return
+        if (!res.ok) {
+          if (res.status === 404) {
+            const latest = tabsRef.current.find((tab) => tab.path === key)
+            if (latest && latest.workspaceId === wsId) {
+              setExternalConflictWarnings((prev) => ({
+                ...prev,
+                [key]: `${latest.name || 'This file'} was deleted externally. Your unsaved content was kept; automatic saving is paused for this file.`,
+              }))
+              if (latest.modified || latest.content !== latest.originalContent) markExternalConflict(latest)
+              else if (autoSaveTabPathRef.current === key) {
+                clearTimeout(autoSaveTimerRef.current)
+                autoSaveTimerRef.current = undefined
+                autoSaveTabPathRef.current = null
+              }
+            }
+          }
+          return
+        }
         const data: FileReadResponse = await res.json()
         if (typeof data.content !== 'string' || data.fileType) return
 
@@ -1186,7 +1265,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         <div className="flex-1 min-h-0 relative">
           {mobilePanel === 'files' && (
             <div className="h-full animate-fade-in">
-              <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
+              <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} onDeletePath={handleExplorerDelete} onDeletedPath={handleExplorerDeleted} onPathRenamed={handleExplorerRenamed} roster={collabRoster} />
             </div>
           )}
           {mobilePanel === 'code' && (
@@ -1429,7 +1508,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
             <div style={{ width: sidebarWidth }} className="shrink-0 flex flex-col border-r border-border overflow-hidden bg-bg-secondary">
               {/* File explorer stays mounted (hidden when inactive) so its tree + expansion persist across tab switches. */}
               <div className={`flex-1 min-h-0 ${sidebarTab === 'files' ? 'flex flex-col' : 'hidden'}`}>
-                <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} roster={collabRoster} />
+                <FileExplorer authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} onFileSelect={(entry, opts) => { void openFile(entry, opts) }} selectedPath={activeTab} onRegisterActions={handleRegisterExplorerActions} onAddFolder={openAddFolder} onOpenTerminal={role !== 'viewer' ? openFolderTerminal : undefined} onCloseWorkspace={(id) => { void handleCloseWorkspace(id) }} onDeletePath={handleExplorerDelete} onDeletedPath={handleExplorerDeleted} onPathRenamed={handleExplorerRenamed} roster={collabRoster} />
               </div>
               {sidebarTab === 'search' && <SearchPanel authFetch={authFetch} workspaces={workspacesApi?.workspaces || []} workspaceId={workspaceId} readOnly={role === 'viewer'} onOpenFile={(entry, line) => {
                 // Search spans all roots; each result carries its own workspaceId,

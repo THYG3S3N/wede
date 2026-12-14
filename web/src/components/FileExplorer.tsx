@@ -378,12 +378,15 @@ interface RootSectionProps {
   canClose: boolean
   showHeader: boolean
   onOpenTerminal?: (wsId: string, path: string) => void
+  onDeletePath?: (wsId: string, path: string) => boolean
+  onDeletedPath?: (wsId: string, path: string) => void
+  onPathRenamed?: (wsId: string, oldPath: string, newPath: string) => void
 }
 
 /* ── One workspace root: a collapsible section with its own scoped file tree. ──
    `ws` is { id, name, root }. All file/git calls are rewritten to this root's
    /api/workspaces/<id>/... endpoints, so several roots coexist independently. */
-function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onFocus, onClose, canClose, showHeader, onOpenTerminal }: RootSectionProps) {
+function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onFocus, onClose, canClose, showHeader, onOpenTerminal, onDeletePath, onDeletedPath, onPathRenamed }: RootSectionProps) {
   // wsFetch mirrors authFetch but pins every legacy /api/<service> path to THIS
   // workspace, so the tree, git status, and mutations act on this root alone.
   const wsFetch = useMemo(() => makeWsFetch(authFetch, ws.id), [authFetch, ws.id])
@@ -555,7 +558,11 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     }
   }
 
-  const handleDelete = (path: string) => setConfirmDelete(path)
+  const [deleteWarning, setDeleteWarning] = useState(false)
+  const handleDelete = (path: string) => {
+    setDeleteWarning(onDeletePath?.(ws.id, path) ?? false)
+    setConfirmDelete(path)
+  }
 
   const confirmAndDelete = async () => {
     if (!confirmDelete) return
@@ -569,6 +576,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       return
     }
     setFocusedDir((current) => current === path || current.startsWith(`${path}/`) ? '' : current)
+    onDeletedPath?.(ws.id, path)
     void refreshTree()
   }
 
@@ -595,6 +603,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     setFocusedDir((current) => current === renaming || current.startsWith(`${renaming}/`)
       ? `${newPath}${current.slice(renaming.length)}`
       : current)
+    onPathRenamed?.(ws.id, renaming, newPath)
     setRenaming(null); setRenameName(''); void refreshTree({ oldPath: renaming, newPath })
   }
 
@@ -681,7 +690,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
 
       {confirmDelete && (
         <ConfirmDialog
-          message={`Delete "${confirmDelete.split('/').pop()}"? This cannot be undone.`}
+          message={`Delete "${confirmDelete.split('/').pop()}"? This cannot be undone.${deleteWarning ? ' Open files have unsaved changes; deleting will discard them.' : ''}`}
           onConfirm={() => { void confirmAndDelete() }}
           onCancel={() => setConfirmDelete(null)}
         />
@@ -701,10 +710,13 @@ export interface FileExplorerProps {
   onCloseWorkspace?: (id: string) => void
   roster?: PresenceMember[]
   onOpenTerminal?: (wsId: string, path: string) => void
+  onDeletePath?: (wsId: string, path: string) => boolean
+  onDeletedPath?: (wsId: string, path: string) => void
+  onPathRenamed?: (wsId: string, oldPath: string, newPath: string) => void
 }
 
 /* ── Main explorer: renders every open workspace as a root section. ── */
-export default function FileExplorer({ authFetch, workspaces = [], workspaceId, onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [], onOpenTerminal }: FileExplorerProps) {
+export default function FileExplorer({ authFetch, workspaces = [], workspaceId, onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [], onOpenTerminal, onDeletePath, onDeletedPath, onPathRenamed }: FileExplorerProps) {
   const [focusedRoot, setFocusedRoot] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(workspaces.filter((ws) => ws.id !== workspaceId).map((ws) => ws.id)))
   const sectionActions = useRef<Record<string, ExplorerActions>>({})
@@ -776,6 +788,9 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
             canClose={roots.length > 1 && !!onCloseWorkspace}
             onClose={() => onCloseWorkspace?.(ws.id)}
             onOpenTerminal={onOpenTerminal}
+            onDeletePath={onDeletePath}
+            onDeletedPath={onDeletedPath}
+            onPathRenamed={onPathRenamed}
           />
         ))}
       </div>
