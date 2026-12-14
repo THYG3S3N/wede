@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"syscall"
 	"runtime"
 	"strings"
 	"sync"
@@ -229,12 +228,14 @@ func (h *Handler) Close() {
 	}
 }
 
-// closeSessionLocked terminates one PTY and its process group. Caller holds h.mu.
+// closeSessionLocked terminates one PTY and shell. Caller holds h.mu.
 func (h *Handler) closeSessionLocked(id string, s *session) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		delete(h.sessions, id)
+		if h.sessions[id] == s {
+			delete(h.sessions, id)
+		}
 		return
 	}
 	s.closed = true
@@ -243,15 +244,12 @@ func (h *Handler) closeSessionLocked(id string, s *session) {
 		s.ptmx.Close()
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
-		if runtime.GOOS != "windows" {
-			_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGTERM)
-			_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
-		} else {
-			_ = s.cmd.Process.Kill()
-		}
+		_ = s.cmd.Process.Kill()
 	}
 	s.mu.Unlock()
-	delete(h.sessions, id)
+	if h.sessions[id] == s {
+		delete(h.sessions, id)
+	}
 }
 
 // CloseSession idempotently terminates and removes a single terminal session.
@@ -289,9 +287,6 @@ func (h *Handler) getOrCreateSession(id string) (*session, bool, error) {
 	}
 
 	cmd := exec.Command(shell, "-l")
-	if runtime.GOOS != "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	}
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 
@@ -323,7 +318,9 @@ func (h *Handler) getOrCreateSession(id string) (*session, bool, error) {
 				s.mu.Unlock()
 				close(s.done)
 				h.mu.Lock()
-				delete(h.sessions, id)
+				if h.sessions[id] == s {
+					delete(h.sessions, id)
+				}
 				h.mu.Unlock()
 				return
 			}

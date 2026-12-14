@@ -25,7 +25,7 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
   const mountedRef = useRef(true)
   const lifecycleRef = useRef(0)
   const initialSentRef = useRef(false)
-  const ranInitialRef = useRef(false)
+  const initialCommandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Keep the latest onTitle callback in a ref so the PTY title handler (wired once
   // in the setup effect below) always calls the current one without re-running setup.
   const onTitleRef = useRef(onTitle)
@@ -115,18 +115,17 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
         // Run a one-shot task command once the PTY is connected (fresh sessions
         // only; a small delay lets the shell print its prompt first).
         if (!isReconnect && !initialSentRef.current && initialCommand) {
-          ranInitialRef.current = true
           initialSentRef.current = true
           const cmd = initialCommand
-          setTimeout(() => {
-            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-              wsRef.current.send(cmd + '\r')
+          initialCommandTimerRef.current = setTimeout(() => {
+            initialCommandTimerRef.current = null
+            if (!disposed && lifecycleRef.current === lifecycle && wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(cmd + '\r')
+              onInitialRun?.()
             }
-            onInitialRun?.()
           }, 350)
         }
         if (initialCommand && !initialSentRef.current) {
-          ranInitialRef.current = true
           initialSentRef.current = true
           onInitialRun?.()
         }
@@ -145,6 +144,8 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
 
       ws.onclose = () => {
         if (disposed || !mountedRef.current || lifecycleRef.current !== lifecycle) return
+        if (initialCommandTimerRef.current) clearTimeout(initialCommandTimerRef.current)
+        initialCommandTimerRef.current = null
         // Only reconnect if this is still the active WebSocket
         if (wsRef.current !== ws) return
         wsRef.current = null
@@ -186,6 +187,8 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
       mountedRef.current = false
       lifecycleRef.current++
       if (reconnectRef.current) clearTimeout(reconnectRef.current)
+      if (initialCommandTimerRef.current) clearTimeout(initialCommandTimerRef.current)
+      initialCommandTimerRef.current = null
       ro.disconnect()
       if (wsRef.current) { wsRef.current.onclose = null; wsRef.current.close() }
       term.dispose()
