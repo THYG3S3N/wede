@@ -1,6 +1,7 @@
 // Shared domain types for the wede frontend, used across lib/hooks/components.
 // Kept intentionally loose where the backend's JSON shapes are informally typed
 // (this is a type-level migration only — no runtime validation was added).
+import type { DragEvent } from 'react'
 
 // An open editor tab. Ordinary file tabs carry `rel` + `workspaceId` and a
 // composite `path` (see lib/fileKey.ts); "special" tabs (browser/gitgraph/
@@ -120,6 +121,9 @@ export interface ExplorerActions {
   refresh: () => void
   newFile: () => void
   newFolder: () => void
+  pasteRoot: () => void
+  dropRoot: (event: DragEvent) => void
+  clearSelection: () => void
 }
 
 // Actions a mounted <Editor> registers with the parent IDE (currently just

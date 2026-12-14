@@ -339,6 +339,7 @@ function TreeNode({
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
         onContextMenu={(e: MouseEvent<HTMLDivElement>) => { e.preventDefault(); onSelectionContext(entry.path); setCtx({ x: e.clientX, y: e.clientY }) }}
+        data-tree-entry="true"
         className={`relative flex items-center h-[26px] cursor-pointer text-[12px] transition-colors select-none group ${
           isMultiSelected
             ? 'bg-accent/20 ring-1 ring-inset ring-accent/40 text-text-primary'
@@ -487,7 +488,6 @@ interface RootSectionProps {
   register: (wsId: string, actions: ExplorerActions | null) => void
   collapsed: boolean
   onToggleCollapse: () => void
-  onFocus: () => void
   onClose: () => void
   canClose: boolean
   showHeader: boolean
@@ -500,7 +500,7 @@ interface RootSectionProps {
 /* ── One workspace root: a collapsible section with its own scoped file tree. ──
    `ws` is { id, name, root }. All file/git calls are rewritten to this root's
    /api/workspaces/<id>/... endpoints, so several roots coexist independently. */
-function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onFocus, onClose, canClose, showHeader, onOpenTerminal, onDeletePath, onDeletedPath, onPathRenamed }: RootSectionProps) {
+function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster, register, collapsed, onToggleCollapse, onClose, canClose, showHeader, onOpenTerminal, onDeletePath, onDeletedPath, onPathRenamed }: RootSectionProps) {
   // wsFetch mirrors authFetch but pins every legacy /api/<service> path to THIS
   // workspace, so the tree, git status, and mutations act on this root alone.
   const wsFetch = useMemo(() => makeWsFetch(authFetch, ws.id), [authFetch, ws.id])
@@ -514,8 +514,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     return m
   }, [roster])
 
-  const [files, _setFiles] = useState<TreeEntry[]>([])
-  const setFiles = (v: unknown) => _setFiles(Array.isArray(v) ? v as TreeEntry[] : [])
+  const [files, setFiles] = useState<TreeEntry[]>([])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [childrenByPath, setChildrenByPath] = useState<Record<string, TreeEntry[]>>({})
   const loadingDirs = useRef(new Set<string>())
@@ -575,6 +574,17 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     } catch { /* ignore */ }
   }, [wsFetch])
 
+  const commitSelection = useCallback((paths: string[], anchor?: string | null) => {
+    const next = new Set(paths)
+    selectedPathsRef.current = next
+    setSelectedPaths(next)
+    if (anchor !== undefined) selectionAnchorRef.current = anchor
+  }, [])
+  const clearSelection = useCallback(() => {
+    updateFocusedEntry('')
+    commitSelection([], null)
+  }, [commitSelection, updateFocusedEntry])
+
   const refreshTree = useCallback(async (renamed?: { oldPath: string; newPath: string } | { oldPath: string; newPath: string }[]) => {
     const requestId = ++refreshRequest.current
     const renames = renamed ? (Array.isArray(renamed) ? renamed : [renamed]) : []
@@ -598,11 +608,13 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     setFiles(rootEntries)
     const nextChildren: Record<string, TreeEntry[]> = {}
     const validDirs = new Set<string>()
+    const fetchedDirectories = new Set([''])
     const pending = [...mappedExpanded].sort((a, b) => a.split('/').length - b.split('/').length)
     for (const path of pending) {
       const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
       const siblings = parent ? nextChildren[parent] ?? mappedChildren[parent] : rootEntries
       if (!siblings?.some((entry) => entry.isDir && entry.path === path)) continue
+      fetchedDirectories.add(path)
       const entries = await fetchDirectory(path)
       if (requestId !== refreshRequest.current) return
       if (!entries) continue
@@ -626,7 +638,8 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       missingParents.add(path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '')
     }
     for (const parent of missingParents) {
-      if (!parent) continue
+      if (!parent || fetchedDirectories.has(parent)) continue
+      fetchedDirectories.add(parent)
       const entries = await fetchDirectory(parent)
       if (requestId !== refreshRequest.current) return
       for (const entry of entries || []) availableEntries.set(entry.path, entry)
@@ -635,26 +648,18 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
 
     setChildrenByPath(nextChildren)
     setExpanded(new Set([...mappedExpanded].filter((path) => validDirs.has(path))))
-    const validSelection = [...selectedPathsRef.current].filter(isPathStillValid)
-    selectedPathsRef.current = new Set(validSelection)
-    setSelectedPaths(selectedPathsRef.current)
+    const anchor = selectionAnchorRef.current
+    commitSelection([...selectedPathsRef.current].filter(isPathStillValid), anchor && isPathStillValid(anchor) ? anchor : null)
     updateFocusedEntry((current) => current && (!candidates.has(current) || availableEntries.has(current)) ? current : '')
-    if (selectionAnchorRef.current && !isPathStillValid(selectionAnchorRef.current)) selectionAnchorRef.current = null
     const currentClipboard = clipboardRef.current
     if (currentClipboard) {
       const entries = currentClipboard.entries.filter((entry) => isPathStillValid(entry.path))
       updateClipboard(entries.length ? { ...currentClipboard, entries } : null)
     }
     void loadGitStatus()
-  }, [childrenByPath, expanded, fetchDirectory, loadGitStatus, updateClipboard, updateFocusedEntry])
+  }, [childrenByPath, expanded, fetchDirectory, loadGitStatus, updateClipboard, updateFocusedEntry, commitSelection])
 
   const visibleEntries = useMemo(() => visibleTreeEntries(files, expanded, childrenByPath), [files, expanded, childrenByPath])
-  const commitSelection = useCallback((paths: string[], anchor?: string | null) => {
-    const next = new Set(paths)
-    selectedPathsRef.current = next
-    setSelectedPaths(next)
-    if (anchor !== undefined) selectionAnchorRef.current = anchor
-  }, [])
   const handleSelectionClick = useCallback((path: string, ctrl: boolean, shift: boolean) => {
     if (shift) {
       const anchor = selectionAnchorRef.current || path
@@ -691,10 +696,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     })
     updateClipboard({ entries, op })
   }, [selectedActionPaths, files, childrenByPath, updateClipboard])
-  const getDragPaths = useCallback((path: string) => selectedActionPaths(path), [selectedActionPaths])
-
   const beginCreate = useCallback((type: 'file' | 'folder', destination: string) => {
-    onFocus()
     if (collapsed) onToggleCollapse()
     if (destination) {
       setExpanded((current) => new Set(current).add(destination))
@@ -702,7 +704,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     }
     setNewName('')
     setCreation({ type, destination })
-  }, [onFocus, collapsed, onToggleCollapse, loadChildren])
+  }, [collapsed, onToggleCollapse, loadChildren])
 
   const movePaths = async (paths: string[], targetDir: string, explicitNewPath?: string, consumeCutClipboard = false) => {
     const sources = normalizeSelectedPaths(paths, files, childrenByPath)
@@ -736,10 +738,10 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     }
     if (renames.length) {
       updateFocusedEntry((current) => remapPath(current, renames))
-      const selected = [...selectedPathsRef.current].map((path) => remapPath(path, renames))
-      selectedPathsRef.current = new Set(selected)
-      setSelectedPaths(selectedPathsRef.current)
-      if (selectionAnchorRef.current) selectionAnchorRef.current = remapPath(selectionAnchorRef.current, renames)
+      commitSelection(
+        [...selectedPathsRef.current].map((path) => remapPath(path, renames)),
+        selectionAnchorRef.current ? remapPath(selectionAnchorRef.current, renames) : null,
+      )
       const currentClipboard = clipboardRef.current
       if (currentClipboard) {
         const entries = currentClipboard.op === 'cut' && consumeCutClipboard
@@ -763,17 +765,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     // RootSection is keyed by workspace ID, so initialize once per workspace.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ws.id])
-
-  // Register per-section actions so the parent can route global new-file/refresh
-  // triggers (command palette / SSE watcher) to the focused root.
-  useEffect(() => {
-    register(ws.id, {
-      refresh: () => { void refreshTree() },
-      newFile: () => beginCreate('file', ''),
-      newFolder: () => beginCreate('folder', ''),
-    })
-    return () => register(ws.id, null)
-  }, [register, ws.id, refreshTree, onFocus, beginCreate])
 
   const toggleExpand = (path: string) => {
     setExpanded((prev) => {
@@ -906,6 +897,18 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     void movePaths(paths, targetDir)
   }
 
+  useEffect(() => {
+    register(ws.id, {
+      refresh: () => { void refreshTree() },
+      newFile: () => beginCreate('file', ''),
+      newFolder: () => beginCreate('folder', ''),
+      pasteRoot: () => { void handlePaste('') },
+      dropRoot: (event) => handleDropPath(event, ''),
+      clearSelection,
+    })
+    return () => register(ws.id, null)
+  }, [register, ws.id, refreshTree, beginCreate, handlePaste, clearSelection, handleDropPath])
+
   const [deleteWarning, setDeleteWarning] = useState(false)
   const handleDelete = (path: string) => {
     const targets = selectedActionPaths(path)
@@ -935,7 +938,8 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       const isDeleted = (candidate: string) => deletedPaths.some((path) => candidate === path || candidate.startsWith(`${path}/`))
       updateFocusedEntry((current) => isDeleted(current) ? '' : current)
       if (selectionAnchorRef.current && isDeleted(selectionAnchorRef.current)) selectionAnchorRef.current = null
-      commitSelection([...selectedPathsRef.current].filter((path) => !isDeleted(path)))
+      const anchor = selectionAnchorRef.current
+      commitSelection([...selectedPathsRef.current].filter((path) => !isDeleted(path)), anchor && !isDeleted(anchor) ? anchor : null)
       const currentClipboard = clipboardRef.current
       if (currentClipboard) {
         const entries = currentClipboard.entries.filter((entry) => !isDeleted(entry.path))
@@ -995,7 +999,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const isCollapsed = showHeader && collapsed
 
   return (
-    <div className="border-b border-border/40 last:border-b-0" onMouseDownCapture={onFocus}>
+    <div className="border-b border-border/40 last:border-b-0">
       <input
         ref={uploadInputRef}
         type="file"
@@ -1007,6 +1011,8 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       {showHeader && (
         <div className={`group flex items-center min-h-[36px] px-2.5 sticky top-0 z-10 cursor-pointer select-none ${active ? 'bg-accent/10' : 'bg-bg-secondary hover:bg-bg-hover/60'}`}
           onClick={() => onToggleCollapse()}
+          onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move' }}
+          onDrop={(event) => { event.preventDefault(); event.stopPropagation(); handleDropPath(event, '') }}
           onContextMenu={(event) => { event.preventDefault(); setRootContext({ x: event.clientX, y: event.clientY }) }}>
           <span className="w-[18px] h-[18px] flex items-center justify-center shrink-0">
             {collapsed ? <ChevronRight className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} /> : <ChevronDown className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} />}
@@ -1043,8 +1049,11 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
             onContextMenu={(event) => {
             if (event.target === event.currentTarget) { event.preventDefault(); setRootContext({ x: event.clientX, y: event.clientY }) }
           }} onClick={(event) => {
-            treeRef.current?.focus()
-            if (event.target === event.currentTarget) updateFocusedEntry('')
+            const target = event.target
+            if (!(target instanceof Element) || !target.closest('[data-tree-entry], input, button, form')) {
+              clearSelection()
+            }
+            if (!(target instanceof Element) || !target.closest('input, form')) treeRef.current?.focus()
           }}>
             {selectedPaths.size > 1 && (
               <div className="px-3 py-1 text-[10px] text-accent" role="status">{selectedPaths.size} items selected</div>
@@ -1073,7 +1082,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
                 workspaceRoot={ws.root}
                 onSelectionClick={handleSelectionClick}
                 onSelectionContext={handleSelectionContext}
-                onDragPaths={getDragPaths}
+                onDragPaths={selectedActionPaths}
                 onCreate={beginCreate}
                 creation={creation}
                 newName={newName}
@@ -1095,6 +1104,8 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
         items={[
           { label: 'New File', icon: FilePlus, action: () => beginCreate('file', '') },
           { label: 'New Folder', icon: FolderPlus, action: () => beginCreate('folder', '') },
+          { separator: true },
+          { label: 'Paste', icon: Clipboard, action: () => { void handlePaste('') } },
           { separator: true },
           { label: 'Upload', icon: Upload, action: () => chooseUploadTarget('') },
         ]}
@@ -1130,7 +1141,6 @@ export interface FileExplorerProps {
 
 /* ── Main explorer: renders every open workspace as a root section. ── */
 export default function FileExplorer({ authFetch, workspaces = [], workspaceId, onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [], onOpenTerminal, onDeletePath, onDeletedPath, onPathRenamed }: FileExplorerProps) {
-  const [focusedRoot, setFocusedRoot] = useState<string | null>(null)
   const [workspaceContext, setWorkspaceContext] = useState<{ x: number; y: number } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(workspaces.filter((ws) => ws.id !== workspaceId).map((ws) => ws.id)))
   const sectionActions = useRef<Record<string, ExplorerActions>>({})
@@ -1142,16 +1152,13 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
 
   const roots = workspaces
   const rootIds = roots.map((ws) => ws.id).join('\0')
-  const activeRoot = workspaceId && roots.some((r) => r.id === workspaceId)
-    ? workspaceId
-    : focusedRoot && roots.some((r) => r.id === focusedRoot) ? focusedRoot : roots[0]?.id
+  const activeRoot = workspaceId && roots.some((r) => r.id === workspaceId) ? workspaceId : roots[0]?.id
 
   useEffect(() => {
     setCollapsed(new Set(rootIds.split('\0').filter((id) => id && id !== workspaceId)))
   }, [workspaceId, rootIds])
 
-  // Route the command-palette / SSE global triggers to the focused root (new
-  // file/folder) or fan out to every root (refresh).
+  // Route global file actions to the active workspace and refresh every root.
   useEffect(() => {
     onRegisterActions?.({
       refresh: () => Object.values(sectionActions.current).forEach((a) => a?.refresh?.()),
@@ -1170,6 +1177,8 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
     <div className="h-full flex flex-col bg-bg-secondary overflow-hidden">
       {/* Header — single root shows the folder name; multi-root shows "Explorer". */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border shrink-0"
+        onDragOver={(event) => { if (activeRoot) { event.preventDefault(); event.dataTransfer.dropEffect = 'move' } }}
+        onDrop={(event) => { if (activeRoot) { event.preventDefault(); event.stopPropagation(); sectionActions.current[activeRoot]?.dropRoot(event) } }}
         onContextMenu={(event) => { event.preventDefault(); setWorkspaceContext({ x: event.clientX, y: event.clientY }) }}>
         <span className={`text-[16px] font-semibold truncate ${roots.length === 1 && roots[0].id === workspaceId ? 'text-accent' : 'text-text-secondary'}`}>
           {roots.length === 1 ? roots[0].name : 'Explorer'}
@@ -1188,12 +1197,16 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
         items={[
           { label: 'New File', icon: FilePlus, action: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFile?.() },
           { label: 'New Folder', icon: FolderPlus, action: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFolder?.() },
+          { separator: true },
+          { label: 'Paste', icon: Clipboard, action: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.pasteRoot?.() },
         ]}
         onClose={() => setWorkspaceContext(null)}
       />}
 
       {/* Roots */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden select-none">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden select-none" onClick={(event) => {
+        if (event.target === event.currentTarget && activeRoot) sectionActions.current[activeRoot]?.clearSelection()
+      }}>
         {roots.length === 0 && (
           <div className="px-3 py-4 text-[12px] text-text-muted">No folders open.</div>
         )}
@@ -1205,7 +1218,6 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
             showHeader={roots.length > 1}
             collapsed={collapsed.has(ws.id)}
             onToggleCollapse={() => toggleCollapse(ws.id)}
-            onFocus={() => setFocusedRoot(ws.id)}
             canClose={roots.length > 1 && !!onCloseWorkspace}
             onClose={() => onCloseWorkspace?.(ws.id)}
             onOpenTerminal={onOpenTerminal}
