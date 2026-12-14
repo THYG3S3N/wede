@@ -1,5 +1,7 @@
 # Handoff
 
+FileExplorer folder clicks select and mark that folder as the destination for new files/folders; file clicks select the file's parent folder. Clicking a workspace root or empty tree space resets the destination to the root. Deleting the selected folder or one of its ancestors resets the destination, and renaming an ancestor updates its path. New File/New Folder continue routing through the matching workspace section and its existing scoped fetch. No build, lint, tests, commit, or push were run.
+
 File creation uses exclusive `os.OpenFile` flags so an existing file is never overwritten; file name collisions return HTTP 409. FileExplorer create, delete, rename, and copy mutations check `response.ok`, display server error text (or the HTTP status), and only proceed with success UI updates after a successful response. Existing endpoints and workspace path/security checks remain unchanged. No build, lint, tests, commit, or push were run.
 
 The built-in LSP extension map keeps `.tsx` mapped to `typescript` and `.jsx` to `javascript` for server selection. The LSP `languageId` is specialized to `typescriptreact` for `.tsx` and `javascriptreact` for `.jsx`; all other languages use the mapped language ID. The docked terminal resize handle has a 10 px grab area with a centered 1 px divider, row-resize cursor, and subtle accent hover. `handleMouseDown('terminal')` is unchanged. No build, lint, tests, commit, or push were run.

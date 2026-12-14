@@ -188,6 +188,7 @@ interface TreeNodeProps {
   onDelete: (path: string) => void
   onRename: (path: string) => void
   onFocusDir: (path: string) => void
+  focusedDir: string
   onOpenTerminal?: (wsId: string, path: string) => void
 }
 
@@ -195,12 +196,14 @@ interface TreeNodeProps {
 function TreeNode({
   entry, depth, rootId, onSelect, onToggle, expanded, authFetch,
   onRefresh, selectedPath, gitMap, presenceMap, clipboard, setClipboard,
-  onPaste, onDelete, onRename, onFocusDir, onOpenTerminal,
+  onPaste, onDelete, onRename, onFocusDir, focusedDir, onOpenTerminal,
 }: TreeNodeProps) {
   const [children, setChildren] = useState<TreeEntry[] | null>(null)
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null)
   const isOpen     = expanded.has(entry.path)
-  const isSelected = selectedPath === fileKey(rootId, entry.path)
+  const isSelected = entry.isDir
+    ? focusedDir === entry.path
+    : selectedPath === fileKey(rootId, entry.path)
   const gitStatus  = gitMap?.[entry.path]
   const viewers    = presenceMap?.[entry.path]
   const nameColor  = gitStatus ? GIT_COLOR[gitStatus] : 'text-text-primary'
@@ -227,6 +230,7 @@ function TreeNode({
       if (!isOpen) void loadChildren()
       onFocusDir(entry.path)
     } else {
+      onFocusDir(entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : '')
       onSelect(entry) // single click → preview tab
     }
   }
@@ -330,6 +334,7 @@ function TreeNode({
               gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
               onPaste={onPaste} onDelete={onDelete} onRename={onRename}
               onFocusDir={onFocusDir}
+              focusedDir={focusedDir}
               onOpenTerminal={onOpenTerminal}
             />
           ))}
@@ -515,6 +520,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       alert(`Failed to delete: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
       return
     }
+    setFocusedDir((current) => current === path || current.startsWith(`${path}/`) ? '' : current)
     void loadRoot()
   }
 
@@ -538,6 +544,9 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       alert(`Failed to rename: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
       return
     }
+    setFocusedDir((current) => current === renaming || current.startsWith(`${renaming}/`)
+      ? `${newPath}${current.slice(renaming.length)}`
+      : current)
     setRenaming(null); setRenameName(''); void loadRoot()
   }
 
@@ -560,7 +569,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       {/* Root header — only shown when multiple roots are open (VS Code parity). */}
       {showHeader && (
         <div className={`group flex items-center min-h-[36px] px-2.5 sticky top-0 z-10 cursor-pointer select-none ${active ? 'bg-accent/10' : 'bg-bg-secondary hover:bg-bg-hover/60'}`}
-          onClick={onToggleCollapse}>
+          onClick={() => { setFocusedDir(''); onToggleCollapse() }}>
           <span className="w-[18px] h-[18px] flex items-center justify-center shrink-0">
             {collapsed ? <ChevronRight className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} /> : <ChevronDown className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} />}
           </span>
@@ -594,7 +603,9 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
               onBlur={() => setRenaming(null)}
             />
           )}
-          <div className="py-0.5">
+          <div className="py-0.5" onClick={(event) => {
+            if (event.target === event.currentTarget) setFocusedDir('')
+          }}>
             {files.map((entry) => (
               <TreeNode
                 key={entry.path} entry={entry} depth={0} rootId={ws.id}
@@ -603,6 +614,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
                 gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
                 onPaste={(dir) => { void handlePaste(dir) }} onDelete={handleDelete} onRename={handleRename}
                 onFocusDir={setFocusedDir}
+                focusedDir={focusedDir}
                 onOpenTerminal={onOpenTerminal}
               />
             ))}
