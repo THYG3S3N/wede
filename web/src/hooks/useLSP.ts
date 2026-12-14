@@ -20,8 +20,8 @@ import type { AuthFetch, Tab } from '../types'
 // Map file extensions → LSP language name (must match backend knownServers).
 const EXT_TO_LANG: Record<string, string> = {
   go: 'go',
-  js: 'javascript', jsx: 'javascriptreact', cjs: 'javascript', mjs: 'javascript',
-  ts: 'typescript', tsx: 'typescriptreact',
+  js: 'javascript', jsx: 'javascript', cjs: 'javascript', mjs: 'javascript',
+  ts: 'typescript', tsx: 'typescript',
   py: 'python', pyw: 'python',
   rs: 'rust',
 }
@@ -110,7 +110,7 @@ export function useLSP({ file, token, authFetch, lspEnabled, workspaceId, worksp
         serverUri: wsUrl as `ws://${string}` | `wss://${string}`,
         rootUri,
         documentUri,
-        languageId: lang,
+        languageId: ext === 'tsx' ? 'typescriptreact' : ext === 'jsx' ? 'javascriptreact' : lang,
         workspaceFolders: [{ uri: rootUri, name: absoluteRoot.split('/').filter(Boolean).pop() || 'workspace' }],
       })
     } catch (err) {

@@ -1,6 +1,6 @@
 # Handoff
 
-LSP language IDs now use `typescriptreact` for `.tsx` and `javascriptreact` for `.jsx`; server selection, extension mapping, WebSocket, URI and workspace behavior remain unchanged. The docked terminal resize handle now has a 10 px grab area with a centered 1 px divider, row-resize cursor, and subtle accent hover. `handleMouseDown('terminal')` is unchanged. No build, lint, tests, commit, or push were run.
+The built-in LSP extension map keeps `.tsx` mapped to `typescript` and `.jsx` to `javascript` for server selection. The LSP `languageId` is specialized to `typescriptreact` for `.tsx` and `javascriptreact` for `.jsx`; all other languages use the mapped language ID. The docked terminal resize handle has a 10 px grab area with a centered 1 px divider, row-resize cursor, and subtle accent hover. `handleMouseDown('terminal')` is unchanged. No build, lint, tests, commit, or push were run.
 
 Implemented “Open in Integrated Terminal” in the file explorer context menu and passed the workspace ID and relative directory path through every tree level. Viewers do not see the action, and the callback retains the existing viewer role check. The IDE resolves the selected workspace root, rejects control characters, safely quotes POSIX single-quoted paths, creates a named terminal and reuses the existing desktop and mobile terminal focus behavior. Terminal session reconciliation now runs once for each workspace ID.
 
