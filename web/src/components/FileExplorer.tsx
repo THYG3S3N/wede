@@ -410,6 +410,8 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const [renameName, setRenameName] = useState('')
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [focusedDir, setFocusedDir] = useState('')
+  const treeRef = useRef<HTMLDivElement>(null)
+  const refreshRequest = useRef(0)
 
   const fetchDirectory = useCallback(async (path: string): Promise<TreeEntry[] | null> => {
     try {
@@ -438,6 +440,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   }, [wsFetch])
 
   const refreshTree = useCallback(async (renamed?: { oldPath: string; newPath: string }) => {
+    const requestId = ++refreshRequest.current
     const remap = (path: string) => renamed && (path === renamed.oldPath || path.startsWith(`${renamed.oldPath}/`))
       ? `${renamed.newPath}${path.slice(renamed.oldPath.length)}`
       : path
@@ -457,7 +460,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     }
 
     const rootEntries = await fetchDirectory('')
-    if (!rootEntries) return
+    if (requestId !== refreshRequest.current || !rootEntries) return
     setFiles(rootEntries)
     const nextChildren: Record<string, TreeEntry[]> = {}
     const validDirs = new Set<string>()
@@ -469,6 +472,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       const siblings = parent ? nextChildren[parent] ?? mappedChildren[parent] : rootEntries
       if (!siblings?.some((entry) => entry.isDir && entry.path === path)) continue
       const entries = await fetchDirectory(path)
+      if (requestId !== refreshRequest.current) return
       if (!entries) continue
       nextChildren[path] = entries
       validDirs.add(path)
@@ -498,6 +502,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       refresh: () => { void refreshTree() },
       newFile: () => { onFocus(); setShowNew('file') },
       newFolder: () => { onFocus(); setShowNew('folder') },
+      resetDestination: () => setFocusedDir(''),
     })
     return () => register(ws.id, null)
   }, [register, ws.id, refreshTree, onFocus])
@@ -595,7 +600,12 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
 
   useEffect(() => {
     const handler = (e: globalThis.KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'v' && clipboard) void handlePaste(focusedDir)
+      const target = e.target
+      const editing = target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.getAttribute('role') === 'textbox')
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v' && clipboard && !editing && document.activeElement === treeRef.current) {
+        e.preventDefault()
+        void handlePaste(focusedDir)
+      }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
@@ -646,7 +656,8 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
               onBlur={() => setRenaming(null)}
             />
           )}
-          <div className="py-0.5" onClick={(event) => {
+          <div ref={treeRef} tabIndex={0} className="py-0.5 outline-none" onClick={(event) => {
+            treeRef.current?.focus()
             if (event.target === event.currentTarget) setFocusedDir('')
           }}>
             {files.map((entry) => (
@@ -705,9 +716,9 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
 
   const roots = workspaces
   const rootIds = roots.map((ws) => ws.id).join('\0')
-  const activeRoot = workspaceId && roots.some((r) => r.id === workspaceId)
-    ? workspaceId
-    : (focusedRoot && roots.some((r) => r.id === focusedRoot)) ? focusedRoot : roots[0]?.id
+  const activeRoot = (focusedRoot && roots.some((r) => r.id === focusedRoot))
+    ? focusedRoot
+    : workspaceId && roots.some((r) => r.id === workspaceId) ? workspaceId : roots[0]?.id
 
   useEffect(() => {
     setCollapsed(new Set(rootIds.split('\0').filter((id) => id && id !== workspaceId)))
@@ -720,6 +731,7 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
       refresh: () => Object.values(sectionActions.current).forEach((a) => a?.refresh?.()),
       newFile: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFile?.(),
       newFolder: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFolder?.(),
+      resetDestination: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.resetDestination?.(),
     })
   }, [onRegisterActions, activeRoot])
 
@@ -746,7 +758,9 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
       </div>
 
       {/* Roots */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden select-none">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden select-none" onClick={(event) => {
+        if (event.target === event.currentTarget && activeRoot) sectionActions.current[activeRoot]?.resetDestination()
+      }}>
         {roots.length === 0 && (
           <div className="px-3 py-4 text-[12px] text-text-muted">No folders open.</div>
         )}

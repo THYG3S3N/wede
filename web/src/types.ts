@@ -120,6 +120,7 @@ export interface ExplorerActions {
   refresh: () => void
   newFile: () => void
   newFolder: () => void
+  resetDestination: () => void
 }
 
 // Actions a mounted <Editor> registers with the parent IDE (currently just
