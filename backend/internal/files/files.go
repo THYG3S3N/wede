@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,6 +34,8 @@ var treeSkipDirs = map[string]bool{
 }
 
 const treeMaxFiles = 10000
+
+const maxUploadSize int64 = 100 * 1024 * 1024
 
 // Tree returns a flat, sorted list of file paths (relative to the workspace root,
 // slash-separated) for the Quick Open finder. Directory noise (.git, node_modules,
@@ -294,6 +297,125 @@ func (h *Handler) Read(w http.ResponseWriter, r *http.Request) {
 		"path":    reqPath,
 		"content": string(data),
 	})
+}
+
+// Upload writes one regular multipart file into a workspace-relative directory.
+func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if !h.checkWorkspace(w) {
+		return
+	}
+	// Leave bounded room for multipart headers and the destination field.
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize+(1<<20))
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			json.NewEncoder(w).Encode(map[string]string{"error": "upload exceeds 100 MB"})
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "invalid multipart form"})
+		}
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	if r.MultipartForm == nil || len(r.MultipartForm.File["file"]) != 1 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "exactly one file is required"})
+		return
+	}
+
+	destDir, ok := h.safePath(r.FormValue("path"))
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]string{"error": "path outside workspace"})
+		return
+	}
+	dirInfo, err := os.Stat(destDir)
+	if err != nil || !dirInfo.IsDir() {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "destination directory not found"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "file is required"})
+		return
+	}
+	defer file.Close()
+	filename := header.Filename
+	if filename == "" || strings.ContainsAny(filename, `/\\`) || filename == "." || filename == ".." {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "upload must be a single file"})
+		return
+	}
+	dest, ok := h.safePath(filepath.Join(r.FormValue("path"), filename))
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]string{"error": "path outside workspace"})
+		return
+	}
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]string{"error": "file already exists"})
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	written, copyErr := io.Copy(out, io.LimitReader(file, maxUploadSize+1))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil || written > maxUploadSize {
+		_ = os.Remove(dest)
+		if written > maxUploadSize {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			json.NewEncoder(w).Encode(map[string]string{"error": "upload exceeds 100 MB"})
+			return
+		}
+		if copyErr == nil {
+			copyErr = closeErr
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": copyErr.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+// Download streams one workspace file as an attachment.
+func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
+	if !h.checkWorkspace(w) {
+		return
+	}
+	full, ok := h.safePath(r.URL.Query().Get("path"))
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]string{"error": "path outside workspace"})
+		return
+	}
+	file, err := os.Open(full)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "file not found"})
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "path is not a regular file"})
+		return
+	}
+	if disposition := mime.FormatMediaType("attachment", map[string]string{"filename": info.Name()}); disposition != "" {
+		w.Header().Set("Content-Disposition", disposition)
+	}
+	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 }
 
 func (h *Handler) Write(w http.ResponseWriter, r *http.Request) {

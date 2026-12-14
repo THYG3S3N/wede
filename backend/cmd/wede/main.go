@@ -162,6 +162,8 @@ func main() {
 	protected.HandleFunc("GET /api/workspaces/{id}/files", rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().List }))
 	protected.HandleFunc("GET /api/workspaces/{id}/files/tree", rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().Tree }))
 	protected.HandleFunc("GET /api/workspaces/{id}/files/read", rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().Read }))
+	protected.HandleFunc("GET /api/workspaces/{id}/files/download", rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().Download }))
+	protected.Handle("POST /api/workspaces/{id}/files/upload", re(rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().Upload })))
 	protected.Handle("PUT /api/workspaces/{id}/files/write", re(rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().Write })))
 	protected.Handle("POST /api/workspaces/{id}/files/create", re(rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().Create })))
 	protected.Handle("DELETE /api/workspaces/{id}/files/delete", re(rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Files().Delete })))

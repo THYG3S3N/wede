@@ -18,6 +18,7 @@ package auth
 //   DELETE /api/files/delete
 //   POST   /api/files/rename
 //   POST   /api/files/copy
+//   POST   /api/files/upload
 //   POST   /api/files/format
 //   POST   /api/git/stage            (and all git mutation routes)
 //   POST   /api/git/unstage
@@ -41,7 +42,7 @@ package auth
 //   GET    /api/workspaces/{id}/doc/{room...}  (CRDT collaborative-doc WebSocket)
 //
 // READ-ONLY routes need only h.Middleware (all roles including viewer pass):
-//   GET /api/files, /api/files/read, /api/files/tree, /api/git/status, etc.
+//   GET /api/files, /api/files/read, /api/files/tree, /api/files/download, /api/git/status, etc.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import (
