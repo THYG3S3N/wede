@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 type WorkspaceProvider interface {
@@ -443,9 +444,27 @@ func (h *Handler) Copy(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": "source not found"})
 		return
 	}
+	if srcFull == dstFull || (srcInfo.IsDir() && strings.HasPrefix(dstFull, srcFull+string(filepath.Separator))) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "cannot copy a directory into itself"})
+		return
+	}
+	if _, err := os.Lstat(dstFull); err == nil {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{"error": "destination already exists"})
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
 
 	if err := copyRecursive(srcFull, dstFull, srcInfo); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		if errors.Is(err, os.ErrExist) {
+			w.WriteHeader(http.StatusConflict)
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
@@ -455,8 +474,15 @@ func (h *Handler) Copy(w http.ResponseWriter, r *http.Request) {
 
 // copyRecursive copies src to dst. srcInfo is the result of os.Stat(src).
 func copyRecursive(src, dst string, srcInfo os.FileInfo) error {
+	linkInfo, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if linkInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("cannot copy symbolic links")
+	}
 	if srcInfo.IsDir() {
-		if err := os.MkdirAll(dst, srcInfo.Mode()); err != nil {
+		if err := os.Mkdir(dst, srcInfo.Mode()); err != nil {
 			return err
 		}
 		entries, err := os.ReadDir(src)
@@ -481,10 +507,15 @@ func copyRecursive(src, dst string, srcInfo os.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, srcInfo.Mode())
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, srcInfo.Mode())
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (h *Handler) Rename(w http.ResponseWriter, r *http.Request) {
@@ -510,12 +541,45 @@ func (h *Handler) Rename(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": "path outside workspace"})
 		return
 	}
+	oldInfo, sourceErr := os.Lstat(oldFull)
+	if oldFull == h.workspace() {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]string{"error": "cannot rename workspace root"})
+		return
+	}
+	if sourceErr != nil {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "source not found"})
+		return
+	}
+	if newFull == oldFull || (oldInfo.IsDir() && strings.HasPrefix(newFull, oldFull+string(filepath.Separator))) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "cannot move a directory into itself"})
+		return
+	}
+	if _, err := os.Lstat(newFull); err == nil {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{"error": "destination already exists"})
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
 
 	dir := filepath.Dir(newFull)
-	os.MkdirAll(dir, 0755)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
 
 	if err := os.Rename(oldFull, newFull); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTEMPTY) {
+			w.WriteHeader(http.StatusConflict)
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
