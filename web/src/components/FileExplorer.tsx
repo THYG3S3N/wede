@@ -19,13 +19,17 @@ type GitMap = Record<string, GitStatus>
 
 interface ClipboardEntry {
   path: string
-  op: 'copy' | 'cut'
   isDir: boolean
+}
+
+interface ClipboardState {
+  entries: ClipboardEntry[]
+  op: 'copy' | 'cut'
 }
 
 interface DragEntry {
   workspaceId: string
-  path: string
+  paths: string[]
 }
 
 interface ContextMenuItem {
@@ -56,6 +60,44 @@ function findTreeEntry(files: TreeEntry[], childrenByPath: Record<string, TreeEn
     return null
   }
   return search(files)
+}
+
+function visibleTreeEntries(files: TreeEntry[], expanded: Set<string>, childrenByPath: Record<string, TreeEntry[]>): TreeEntry[] {
+  const result: TreeEntry[] = []
+  const visit = (entries: TreeEntry[]) => {
+    for (const entry of entries) {
+      result.push(entry)
+      if (entry.isDir && expanded.has(entry.path)) visit(childrenByPath[entry.path] || [])
+    }
+  }
+  visit(files)
+  return result
+}
+
+function remapPath(path: string, renames: { oldPath: string; newPath: string }[]): string {
+  const match = renames.find(({ oldPath }) => path === oldPath || path.startsWith(`${oldPath}/`))
+  return match ? `${match.newPath}${path.slice(match.oldPath.length)}` : path
+}
+
+function normalizeSelectedPaths(paths: string[], files: TreeEntry[], childrenByPath: Record<string, TreeEntry[]>): string[] {
+  const unique = [...new Set(paths)].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
+  const kept: string[] = []
+  for (const path of unique) {
+    const hasSelectedParent = kept.some((parent) => {
+      const parentEntry = findTreeEntry(files, childrenByPath, parent)
+      return !!parentEntry?.isDir && path.startsWith(`${parent}/`)
+    })
+    if (!hasSelectedParent) kept.push(path)
+  }
+  return kept
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    alert('Could not copy the path to the clipboard.')
+  }
 }
 
 /* ── File type icon colours (VS Code style) ── */
@@ -199,10 +241,10 @@ interface TreeNodeProps {
   childrenByPath: Record<string, TreeEntry[]>
   onLoadChildren: (path: string) => void
   selectedPath?: string | null
+  selectedPaths: Set<string>
   gitMap: GitMap
   presenceMap: Record<string, PresenceMember[]>
-  clipboard: ClipboardEntry | null
-  setClipboard: (c: ClipboardEntry | null) => void
+  onClipboard: (op: 'cut' | 'copy', path: string) => void
   onPaste: (dir: string) => void
   onDelete: (path: string) => void
   onRename: (path: string) => void
@@ -213,19 +255,25 @@ interface TreeNodeProps {
   onDropPath: (event: DragEvent, targetDir: string) => void
   onUpload: (targetDir: string) => void
   onDownload: (path: string) => void
+  workspaceRoot: string
+  onSelectionClick: (path: string, ctrl: boolean, shift: boolean) => boolean
+  onSelectionContext: (path: string) => void
+  onDragPaths: (path: string) => string[]
 }
 
 /* ── Tree node ── */
 function TreeNode({
   entry, depth, rootId, onSelect, onToggle, expanded, childrenByPath, onLoadChildren,
-  selectedPath, gitMap, presenceMap, clipboard, setClipboard,
+  selectedPath, selectedPaths, gitMap, presenceMap, onClipboard,
   onPaste, onDelete, onRename, onFocusDir, onFocusEntry, focusedDir, onOpenTerminal, onDropPath, onUpload, onDownload,
+  workspaceRoot, onSelectionClick, onSelectionContext, onDragPaths,
 }: TreeNodeProps) {
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null)
   const isOpen     = expanded.has(entry.path)
   const isSelected = entry.isDir
     ? focusedDir === entry.path
     : selectedPath === fileKey(rootId, entry.path)
+  const isMultiSelected = selectedPaths.has(entry.path)
   const gitStatus  = gitMap?.[entry.path]
   const viewers    = presenceMap?.[entry.path]
   const nameColor  = gitStatus ? GIT_COLOR[gitStatus] : 'text-text-primary'
@@ -236,8 +284,9 @@ function TreeNode({
     if (isOpen && entry.isDir && !children) onLoadChildren(entry.path)
   }, [isOpen, entry.isDir, entry.path, children, onLoadChildren])
 
-  const handleClick = () => {
+  const handleClick = (event: MouseEvent<HTMLDivElement>) => {
     onFocusEntry(entry.path)
+    if (onSelectionClick(entry.path, event.metaKey || event.ctrlKey, event.shiftKey)) return
     if (entry.isDir) {
       onToggle(entry.path)
       onFocusDir(entry.path)
@@ -258,8 +307,10 @@ function TreeNode({
       { label: 'Download', icon: Download, action: () => onDownload(entry.path) },
     ]),
     // Copy available for both files and directories (directories use recursive backend copy).
-    { label: 'Cut', icon: Clipboard, action: () => setClipboard({ path: entry.path, op: 'cut', isDir: entry.isDir }) },
-    { label: 'Copy', icon: Copy, action: () => setClipboard({ path: entry.path, op: 'copy', isDir: entry.isDir }) },
+    { label: 'Cut', icon: Clipboard, action: () => onClipboard('cut', entry.path) },
+    { label: 'Copy', icon: Copy, action: () => onClipboard('copy', entry.path) },
+    { label: 'Copy Path', icon: Copy, action: () => { void copyTextToClipboard(`${workspaceRoot.replace(/[\\/]+$/, '')}/${entry.path}`) } },
+    { label: 'Copy Relative Path', icon: Copy, action: () => { void copyTextToClipboard(entry.path) } },
     ...(entry.isDir ? [
       { label: 'Paste', icon: Clipboard, action: () => onPaste(entry.path) },
       { label: 'Upload', icon: Upload, action: () => onUpload(entry.path) },
@@ -277,16 +328,18 @@ function TreeNode({
       <div
         draggable
         onDragStart={(event) => {
-          event.dataTransfer.setData('text/plain', JSON.stringify({ workspaceId: rootId, path: entry.path } satisfies DragEntry))
+          event.dataTransfer.setData('text/plain', JSON.stringify({ workspaceId: rootId, paths: onDragPaths(entry.path) } satisfies DragEntry))
           event.dataTransfer.effectAllowed = 'move'
         }}
         onDragOver={(event) => { if (entry.isDir) { event.preventDefault(); event.dataTransfer.dropEffect = 'move' } }}
         onDrop={(event) => { if (entry.isDir) { event.preventDefault(); event.stopPropagation(); onDropPath(event, entry.path) } }}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
-        onContextMenu={(e: MouseEvent<HTMLDivElement>) => { e.preventDefault(); setCtx({ x: e.clientX, y: e.clientY }) }}
+        onContextMenu={(e: MouseEvent<HTMLDivElement>) => { e.preventDefault(); onSelectionContext(entry.path); setCtx({ x: e.clientX, y: e.clientY }) }}
         className={`relative flex items-center h-[26px] cursor-pointer text-[12px] transition-colors select-none group ${
-          isSelected
+          isMultiSelected
+            ? 'bg-accent/20 ring-1 ring-inset ring-accent/40 text-text-primary'
+            : isSelected
             ? 'bg-accent/10 text-text-primary'
             : 'hover:bg-bg-hover/80'
         }`}
@@ -355,7 +408,7 @@ function TreeNode({
               key={child.path} entry={child} depth={depth + 1} rootId={rootId}
               onSelect={onSelect} onToggle={onToggle} expanded={expanded}
               childrenByPath={childrenByPath} onLoadChildren={onLoadChildren} selectedPath={selectedPath}
-              gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
+              selectedPaths={selectedPaths} gitMap={gitMap} presenceMap={presenceMap} onClipboard={onClipboard}
               onPaste={onPaste} onDelete={onDelete} onRename={onRename}
               onFocusDir={onFocusDir}
               onFocusEntry={onFocusEntry}
@@ -364,6 +417,10 @@ function TreeNode({
               onDropPath={onDropPath}
               onUpload={onUpload}
               onDownload={onDownload}
+              workspaceRoot={workspaceRoot}
+              onSelectionClick={onSelectionClick}
+              onSelectionContext={onSelectionContext}
+              onDragPaths={onDragPaths}
             />
           ))}
         </div>
@@ -447,13 +504,16 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const loadingDirs = useRef(new Set<string>())
   const [showNew, setShowNew] = useState<'file' | 'folder' | null>(null)
   const [newName, setNewName] = useState('')
-  const [clipboard, setClipboard] = useState<ClipboardEntry | null>(null)
+  const [clipboard, setClipboard] = useState<ClipboardState | null>(null)
   const [gitMap, setGitMap] = useState<GitMap>({})
   const [renaming, setRenaming] = useState<string | null>(null)
   const [renameName, setRenameName] = useState('')
-  const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState<string[] | null>(null)
   const [focusedDir, setFocusedDir] = useState('')
   const [focusedEntry, setFocusedEntry] = useState('')
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set())
+  const selectedPathsRef = useRef<Set<string>>(new Set())
+  const selectionAnchorRef = useRef<string | null>(null)
   const [uploadStatus, setUploadStatus] = useState('')
   const [rootContext, setRootContext] = useState<{ x: number; y: number } | null>(null)
   const uploadInputRef = useRef<HTMLInputElement>(null)
@@ -487,17 +547,16 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     } catch { /* ignore */ }
   }, [wsFetch])
 
-  const refreshTree = useCallback(async (renamed?: { oldPath: string; newPath: string }) => {
+  const refreshTree = useCallback(async (renamed?: { oldPath: string; newPath: string } | { oldPath: string; newPath: string }[]) => {
     const requestId = ++refreshRequest.current
-    const remap = (path: string) => renamed && (path === renamed.oldPath || path.startsWith(`${renamed.oldPath}/`))
-      ? `${renamed.newPath}${path.slice(renamed.oldPath.length)}`
-      : path
+    const renames = renamed ? (Array.isArray(renamed) ? renamed : [renamed]) : []
+    const remap = (path: string) => remapPath(path, renames)
     const mappedExpanded = new Set([...expanded].map(remap))
-    const mappedChildren = renamed
+    const mappedChildren = renames.length
       ? Object.fromEntries(Object.entries(childrenByPath).map(([path, entries]) => [remap(path), entries.map((entry) => ({
           ...entry,
           path: remap(entry.path),
-          name: renamed && (entry.path === renamed.oldPath || entry.path.startsWith(`${renamed.oldPath}/`))
+          name: renames.some(({ oldPath }) => entry.path === oldPath || entry.path.startsWith(`${oldPath}/`))
             ? remap(entry.path).split('/').pop() || entry.name
             : entry.name,
         }))]))
@@ -531,6 +590,51 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     setFocusedDir((current) => !current || knownDirs.has(current) ? current : '')
     void loadGitStatus()
   }, [childrenByPath, expanded, fetchDirectory, loadGitStatus])
+
+  const visibleEntries = useMemo(() => visibleTreeEntries(files, expanded, childrenByPath), [files, expanded, childrenByPath])
+  const commitSelection = useCallback((paths: string[], anchor?: string | null) => {
+    const next = new Set(paths)
+    selectedPathsRef.current = next
+    setSelectedPaths(next)
+    if (anchor !== undefined) selectionAnchorRef.current = anchor
+  }, [])
+  const handleSelectionClick = useCallback((path: string, ctrl: boolean, shift: boolean) => {
+    if (shift) {
+      const anchor = selectionAnchorRef.current || path
+      const from = visibleEntries.findIndex((entry) => entry.path === anchor)
+      const to = visibleEntries.findIndex((entry) => entry.path === path)
+      if (from >= 0 && to >= 0) {
+        commitSelection(visibleEntries.slice(Math.min(from, to), Math.max(from, to) + 1).map((entry) => entry.path), anchor)
+      }
+      else commitSelection([path], path)
+      return true
+    }
+    if (ctrl) {
+      const next = new Set(selectedPathsRef.current)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      commitSelection([...next], path)
+      return true
+    }
+    commitSelection([path], path)
+    return false
+  }, [commitSelection, visibleEntries])
+  const handleSelectionContext = useCallback((path: string) => {
+    setFocusedEntry(path)
+    if (!selectedPathsRef.current.has(path)) commitSelection([path], path)
+  }, [commitSelection])
+  const selectedActionPaths = useCallback((path: string) => {
+    const selected = selectedPathsRef.current.has(path) ? [...selectedPathsRef.current] : [path]
+    return normalizeSelectedPaths(selected, files, childrenByPath)
+  }, [files, childrenByPath])
+  const handleClipboard = useCallback((op: 'cut' | 'copy', path: string) => {
+    const entries = selectedActionPaths(path).flatMap((rel) => {
+      const entry = findTreeEntry(files, childrenByPath, rel)
+      return entry ? [{ path: rel, isDir: entry.isDir }] : []
+    })
+    setClipboard({ entries, op })
+  }, [selectedActionPaths, files, childrenByPath])
+  const getDragPaths = useCallback((path: string) => selectedActionPaths(path), [selectedActionPaths])
 
   useEffect(() => {
     setFiles([])
@@ -588,35 +692,53 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   }
 
   const handlePaste = async (targetDir: string) => {
-    if (!clipboard) return
-    const name = clipboard.path.split('/').pop()
-    const dest = targetDir ? `${targetDir}/${name}` : name
-    if (clipboard.op === 'cut' && (dest === clipboard.path || dest.startsWith(`${clipboard.path}/`))) {
-      alert('Cannot move a file or folder into itself.')
-      return
+    if (!clipboard?.entries.length) return
+    const renames: { oldPath: string; newPath: string }[] = []
+    const errors: string[] = []
+    const completed = new Set<string>()
+    for (const entry of clipboard.entries) {
+      const name = entry.path.split('/').pop()
+      if (!name) {
+        errors.push(`${entry.path}: invalid name`)
+        continue
+      }
+      const dest = targetDir ? `${targetDir}/${name}` : name
+      if (clipboard.op === 'cut' && (dest === entry.path || dest.startsWith(`${entry.path}/`))) {
+        errors.push(`${entry.path}: cannot move into itself`)
+        continue
+      }
+      try {
+        const res = clipboard.op === 'cut'
+          ? await wsFetch('/api/files/rename', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ oldPath: entry.path, newPath: dest }),
+            })
+          : await wsFetch('/api/files/copy', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ src: entry.path, dst: dest }),
+            })
+        await ensureMutationOk(res)
+        completed.add(entry.path)
+        if (clipboard.op === 'cut') {
+          renames.push({ oldPath: entry.path, newPath: dest })
+          onPathRenamed?.(ws.id, entry.path, dest)
+        }
+      } catch (error) {
+        errors.push(`${entry.path}: ${error instanceof Error ? error.message : 'operation failed'}`)
+      }
     }
-    try {
-      const res = clipboard.op === 'cut'
-        ? await wsFetch('/api/files/rename', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ oldPath: clipboard.path, newPath: dest }),
-          })
-        : await wsFetch('/api/files/copy', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ src: clipboard.path, dst: dest }),
-          })
-      await ensureMutationOk(res)
+    if (completed.size > 0) {
       if (clipboard.op === 'cut') {
-        onPathRenamed?.(ws.id, clipboard.path, dest)
-        setFocusedDir((current) => current === clipboard.path || current.startsWith(`${clipboard.path}/`)
-          ? `${dest}${current.slice(clipboard.path.length)}`
-          : current)
-        setClipboard(null)
-        void refreshTree({ oldPath: clipboard.path, newPath: dest })
-      } else void refreshTree()
-    } catch (error) {
-      alert(`Failed to ${clipboard.op === 'cut' ? 'move' : 'copy'}: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
+        setFocusedDir((current) => remapPath(current, renames))
+        setFocusedEntry((current) => remapPath(current, renames))
+        commitSelection([...selectedPathsRef.current].map((path) => remapPath(path, renames)))
+        if (selectionAnchorRef.current) selectionAnchorRef.current = remapPath(selectionAnchorRef.current, renames)
+        const remaining = clipboard.entries.filter((entry) => !completed.has(entry.path))
+        setClipboard(remaining.length ? { ...clipboard, entries: remaining } : null)
+      }
+      void refreshTree(renames.length ? renames : undefined)
     }
+    if (errors.length) alert(`Failed to ${clipboard.op === 'cut' ? 'move' : 'copy'} some items:\n${errors.join('\n')}`)
   }
 
   const chooseUploadTarget = (targetDir: string) => {
@@ -680,47 +802,72 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     let dragged: DragEntry
     try { dragged = JSON.parse(event.dataTransfer.getData('text/plain')) as DragEntry } catch { return }
     if (dragged.workspaceId !== ws.id) return
-    const name = dragged.path.split('/').pop()
-    const newPath = targetDir ? `${targetDir}/${name}` : name
-    if (!name || dragged.path === newPath || newPath.startsWith(`${dragged.path}/`)) return
+    const sources = normalizeSelectedPaths(dragged.paths || [], files, childrenByPath)
+    const renames: { oldPath: string; newPath: string }[] = []
+    const errors: string[] = []
     void (async () => {
-      try {
-        const res = await wsFetch('/api/files/rename', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ oldPath: dragged.path, newPath }),
-        })
-        await ensureMutationOk(res)
-        onPathRenamed?.(ws.id, dragged.path, newPath)
-        setFocusedDir((current) => current === dragged.path || current.startsWith(`${dragged.path}/`)
-          ? `${newPath}${current.slice(dragged.path.length)}`
-          : current)
-        void refreshTree({ oldPath: dragged.path, newPath })
-      } catch (error) {
-        alert(`Failed to move: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
+      for (const source of sources) {
+        const name = source.split('/').pop()
+        if (!name) continue
+        const newPath = targetDir ? `${targetDir}/${name}` : name
+        if (source === newPath || newPath.startsWith(`${source}/`)) continue
+        try {
+          const res = await wsFetch('/api/files/rename', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ oldPath: source, newPath }),
+          })
+          await ensureMutationOk(res)
+          renames.push({ oldPath: source, newPath })
+          onPathRenamed?.(ws.id, source, newPath)
+        } catch (error) {
+          errors.push(`${source}: ${error instanceof Error ? error.message : 'move failed'}`)
+        }
       }
+      if (renames.length) {
+        setFocusedDir((current) => remapPath(current, renames))
+        setFocusedEntry((current) => remapPath(current, renames))
+        commitSelection([...selectedPathsRef.current].map((path) => remapPath(path, renames)))
+        if (selectionAnchorRef.current) selectionAnchorRef.current = remapPath(selectionAnchorRef.current, renames)
+        void refreshTree(renames)
+      }
+      if (errors.length) alert(`Failed to move some items:\n${errors.join('\n')}`)
     })()
   }
 
   const [deleteWarning, setDeleteWarning] = useState(false)
   const handleDelete = (path: string) => {
-    setDeleteWarning(onDeletePath?.(ws.id, path) ?? false)
-    setConfirmDelete(path)
+    const targets = selectedActionPaths(path)
+    setDeleteWarning(targets.some((target) => onDeletePath?.(ws.id, target) ?? false))
+    setConfirmDelete(targets)
   }
 
   const confirmAndDelete = async () => {
-    if (!confirmDelete) return
-    const path = confirmDelete
+    if (!confirmDelete?.length) return
+    const targets = confirmDelete
     setConfirmDelete(null)
-    try {
-      const res = await wsFetch(`/api/files/delete?path=${encodeURIComponent(path)}`, { method: 'DELETE' })
-      await ensureMutationOk(res)
-    } catch (error) {
-      alert(`Failed to delete: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
-      return
+    const errors: string[] = []
+    let deleted = 0
+    const deletedPaths: string[] = []
+    for (const path of targets) {
+      try {
+        const res = await wsFetch(`/api/files/delete?path=${encodeURIComponent(path)}`, { method: 'DELETE' })
+        await ensureMutationOk(res)
+        deleted++
+        deletedPaths.push(path)
+        onDeletedPath?.(ws.id, path)
+      } catch (error) {
+        errors.push(`${path}: ${error instanceof Error ? error.message : 'delete failed'}`)
+      }
     }
-    setFocusedDir((current) => current === path || current.startsWith(`${path}/`) ? '' : current)
-    onDeletedPath?.(ws.id, path)
-    void refreshTree()
+    if (deleted) {
+      setFocusedDir((current) => deletedPaths.some((path) => current === path || current.startsWith(`${path}/`)) ? '' : current)
+      if (selectionAnchorRef.current && deletedPaths.some((path) => selectionAnchorRef.current === path || selectionAnchorRef.current?.startsWith(`${path}/`))) {
+        selectionAnchorRef.current = null
+      }
+      commitSelection([...selectedPathsRef.current].filter((path) => !deletedPaths.includes(path)))
+      void refreshTree()
+    }
+    if (errors.length) alert(`Failed to delete some items:\n${errors.join('\n')}`)
   }
 
   const handleRename = (path: string) => {
@@ -754,24 +901,27 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     const handler = (e: globalThis.KeyboardEvent) => {
       const target = e.target
       const editing = target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.getAttribute('role') === 'textbox')
-      if ((e.metaKey || e.ctrlKey) && !editing && document.activeElement === treeRef.current) {
-        const key = e.key.toLowerCase()
-        if (key === 'x' || key === 'c') {
-          const rel = focusedEntry
-          const entry = findTreeEntry(files, childrenByPath, rel)
-          if (!entry || !rel) return
-          e.preventDefault()
-          setClipboard({ path: rel, op: key === 'x' ? 'cut' : 'copy', isDir: entry.isDir })
-          return
-        }
-        if (key !== 'v' || !clipboard) return
+      if (editing || document.activeElement !== treeRef.current) return
+      if (e.key === 'Delete' && selectedPathsRef.current.size) {
+        e.preventDefault()
+        handleDelete([...selectedPathsRef.current][0])
+        return
+      }
+      if (!(e.metaKey || e.ctrlKey)) return
+      const key = e.key.toLowerCase()
+      if (key === 'x' || key === 'c') {
+        const rel = selectedPathsRef.current.has(focusedEntry) ? focusedEntry : [...selectedPathsRef.current][0]
+        if (!findTreeEntry(files, childrenByPath, rel) || !rel) return
+        e.preventDefault()
+        handleClipboard(key === 'x' ? 'cut' : 'copy', rel)
+      } else if (key === 'v' && clipboard?.entries.length) {
         e.preventDefault()
         void handlePaste(focusedDir)
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [clipboard, focusedDir, focusedEntry, files, childrenByPath]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [clipboard, focusedDir, focusedEntry, files, childrenByPath, handleClipboard, handleDelete]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectFromRoot = useCallback((entry: TreeEntry, opts?: { preview?: boolean }) => {
     onFileSelect({ ...entry, workspaceId: ws.id, rel: entry.path }, opts)
@@ -834,6 +984,9 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
             treeRef.current?.focus()
             if (event.target === event.currentTarget) { setFocusedDir(''); setFocusedEntry('') }
           }}>
+            {selectedPaths.size > 1 && (
+              <div className="px-3 py-1 text-[10px] text-accent" role="status">{selectedPaths.size} items selected</div>
+            )}
             <div
               className="mx-1 mb-0.5 flex h-[24px] items-center gap-1.5 rounded px-2 text-[11px] text-text-muted hover:bg-bg-hover"
               onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move' }}
@@ -848,7 +1001,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
                 key={entry.path} entry={entry} depth={0} rootId={ws.id}
                 onSelect={selectFromRoot} onToggle={toggleExpand} expanded={expanded}
                 childrenByPath={childrenByPath} onLoadChildren={loadChildren} selectedPath={selectedPath}
-                gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
+                selectedPaths={selectedPaths} gitMap={gitMap} presenceMap={presenceMap} onClipboard={handleClipboard}
                 onPaste={(dir) => { void handlePaste(dir) }} onDelete={handleDelete} onRename={handleRename}
                 onFocusDir={setFocusedDir} onFocusEntry={setFocusedEntry}
                 focusedDir={focusedDir}
@@ -856,6 +1009,10 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
                 onDropPath={handleDropPath}
                 onUpload={chooseUploadTarget}
                 onDownload={(path) => { void downloadFile(path) }}
+                workspaceRoot={ws.root}
+                onSelectionClick={handleSelectionClick}
+                onSelectionContext={handleSelectionContext}
+                onDragPaths={getDragPaths}
               />
             ))}
             {files.length === 0 && (
@@ -873,7 +1030,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
 
       {confirmDelete && (
         <ConfirmDialog
-          message={`Delete "${confirmDelete.split('/').pop()}"? This cannot be undone.${deleteWarning ? ' Open files have unsaved changes; deleting will discard them.' : ''}`}
+          message={`Delete ${confirmDelete.length === 1 ? `"${confirmDelete[0].split('/').pop()}"` : `${confirmDelete.length} selected items`}? This cannot be undone.${deleteWarning ? ' Open files have unsaved changes; deleting will discard them.' : ''}`}
           onConfirm={() => { void confirmAndDelete() }}
           onCancel={() => setConfirmDelete(null)}
         />
