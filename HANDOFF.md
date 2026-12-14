@@ -1,5 +1,7 @@
 # Handoff
 
+FileExplorer routes create, delete, rename, copy, manual refresh, and SSE refresh through one tree refresh per workspace section. It reloads the root and only expanded directories, keeps valid expanded paths, prunes directories removed from disk, remaps expanded paths after rename, and resets `focusedDir` when it no longer exists. Directory opening now loads children from one effect, avoiding the former duplicate request from both the click handler and effect. Lazy loading and existing endpoints remain unchanged. No build, lint, tests, commit, or push were run.
+
 FileExplorer folder clicks select and mark that folder as the destination for new files/folders; file clicks select the file's parent folder. Clicking a workspace root or empty tree space resets the destination to the root. Deleting the selected folder or one of its ancestors resets the destination, and renaming an ancestor updates its path. New File/New Folder continue routing through the matching workspace section and its existing scoped fetch. No build, lint, tests, commit, or push were run.
 
 File creation uses exclusive `os.OpenFile` flags so an existing file is never overwritten; file name collisions return HTTP 409. FileExplorer create, delete, rename, and copy mutations check `response.ok`, display server error text (or the HTTP status), and only proceed with success UI updates after a successful response. Existing endpoints and workspace path/security checks remain unchanged. No build, lint, tests, commit, or push were run.

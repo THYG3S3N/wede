@@ -177,8 +177,8 @@ interface TreeNodeProps {
   onSelect: (entry: TreeEntry, opts?: { preview?: boolean }) => void
   onToggle: (path: string) => void
   expanded: Set<string>
-  authFetch: AuthFetch
-  onRefresh: () => void
+  childrenByPath: Record<string, TreeEntry[]>
+  onLoadChildren: (path: string) => void
   selectedPath?: string | null
   gitMap: GitMap
   presenceMap: Record<string, PresenceMember[]>
@@ -194,11 +194,10 @@ interface TreeNodeProps {
 
 /* ── Tree node ── */
 function TreeNode({
-  entry, depth, rootId, onSelect, onToggle, expanded, authFetch,
-  onRefresh, selectedPath, gitMap, presenceMap, clipboard, setClipboard,
+  entry, depth, rootId, onSelect, onToggle, expanded, childrenByPath, onLoadChildren,
+  selectedPath, gitMap, presenceMap, clipboard, setClipboard,
   onPaste, onDelete, onRename, onFocusDir, focusedDir, onOpenTerminal,
 }: TreeNodeProps) {
-  const [children, setChildren] = useState<TreeEntry[] | null>(null)
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null)
   const isOpen     = expanded.has(entry.path)
   const isSelected = entry.isDir
@@ -209,25 +208,14 @@ function TreeNode({
   const nameColor  = gitStatus ? GIT_COLOR[gitStatus] : 'text-text-primary'
   const badge      = gitStatus ? GIT_BADGE[gitStatus] : null
 
-  const loadChildren = useCallback(async () => {
-    if (!entry.isDir) return
-    try {
-      const res = await authFetch(`/api/files?path=${encodeURIComponent(entry.path)}`)
-      const data: unknown = await res.json()
-      setChildren(Array.isArray(data) ? data as TreeEntry[] : [])
-    } catch { setChildren([]) }
-  }, [entry.path, entry.isDir, authFetch])
-
-  /* eslint-disable react-hooks/set-state-in-effect */
+  const children = childrenByPath[entry.path]
   useEffect(() => {
-    if (isOpen && children === null) void loadChildren()
-  }, [isOpen, children, loadChildren])
-  /* eslint-enable react-hooks/set-state-in-effect */
+    if (isOpen && entry.isDir && !children) onLoadChildren(entry.path)
+  }, [isOpen, entry.isDir, entry.path, children, onLoadChildren])
 
   const handleClick = () => {
     if (entry.isDir) {
       onToggle(entry.path)
-      if (!isOpen) void loadChildren()
       onFocusDir(entry.path)
     } else {
       onFocusDir(entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : '')
@@ -330,7 +318,7 @@ function TreeNode({
             <TreeNode
               key={child.path} entry={child} depth={depth + 1} rootId={rootId}
               onSelect={onSelect} onToggle={onToggle} expanded={expanded}
-              authFetch={authFetch} onRefresh={onRefresh} selectedPath={selectedPath}
+              childrenByPath={childrenByPath} onLoadChildren={onLoadChildren} selectedPath={selectedPath}
               gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
               onPaste={onPaste} onDelete={onDelete} onRename={onRename}
               onFocusDir={onFocusDir}
@@ -412,6 +400,8 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const [files, _setFiles] = useState<TreeEntry[]>([])
   const setFiles = (v: unknown) => _setFiles(Array.isArray(v) ? v as TreeEntry[] : [])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [childrenByPath, setChildrenByPath] = useState<Record<string, TreeEntry[]>>({})
+  const loadingDirs = useRef(new Set<string>())
   const [showNew, setShowNew] = useState<'file' | 'folder' | null>(null)
   const [newName, setNewName] = useState('')
   const [clipboard, setClipboard] = useState<ClipboardEntry | null>(null)
@@ -421,13 +411,21 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [focusedDir, setFocusedDir] = useState('')
 
-  const loadRoot = useCallback(async () => {
+  const fetchDirectory = useCallback(async (path: string): Promise<TreeEntry[] | null> => {
     try {
-      const res = await wsFetch('/api/files?path=')
+      const res = await wsFetch(`/api/files?path=${encodeURIComponent(path)}`)
       const data: unknown = await res.json()
-      if (Array.isArray(data)) setFiles(data)
-    } catch { /* ignore */ }
+      return Array.isArray(data) ? data as TreeEntry[] : null
+    } catch { return null }
   }, [wsFetch])
+
+  const loadChildren = useCallback((path: string) => {
+    if (loadingDirs.current.has(path)) return
+    loadingDirs.current.add(path)
+    void fetchDirectory(path).then((entries) => {
+      if (entries) setChildrenByPath((current) => ({ ...current, [path]: entries }))
+    }).finally(() => loadingDirs.current.delete(path))
+  }, [fetchDirectory])
 
   const loadGitStatus = useCallback(async () => {
     try {
@@ -439,25 +437,70 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     } catch { /* ignore */ }
   }, [wsFetch])
 
+  const refreshTree = useCallback(async (renamed?: { oldPath: string; newPath: string }) => {
+    const remap = (path: string) => renamed && (path === renamed.oldPath || path.startsWith(`${renamed.oldPath}/`))
+      ? `${renamed.newPath}${path.slice(renamed.oldPath.length)}`
+      : path
+    const mappedExpanded = new Set([...expanded].map(remap))
+    const mappedChildren = renamed
+      ? Object.fromEntries(Object.entries(childrenByPath).map(([path, entries]) => [remap(path), entries.map((entry) => ({
+          ...entry,
+          path: remap(entry.path),
+          name: renamed && (entry.path === renamed.oldPath || entry.path.startsWith(`${renamed.oldPath}/`))
+            ? remap(entry.path).split('/').pop() || entry.name
+            : entry.name,
+        }))]))
+      : childrenByPath
+    if (renamed) {
+      setExpanded(mappedExpanded)
+      setFocusedDir((current) => remap(current))
+    }
+
+    const rootEntries = await fetchDirectory('')
+    if (!rootEntries) return
+    setFiles(rootEntries)
+    const nextChildren: Record<string, TreeEntry[]> = {}
+    const validDirs = new Set<string>()
+    const knownDirs = new Set<string>()
+    for (const entry of rootEntries) if (entry.isDir) knownDirs.add(entry.path)
+    const pending = [...mappedExpanded].sort((a, b) => a.split('/').length - b.split('/').length)
+    for (const path of pending) {
+      const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+      const siblings = parent ? nextChildren[parent] ?? mappedChildren[parent] : rootEntries
+      if (!siblings?.some((entry) => entry.isDir && entry.path === path)) continue
+      const entries = await fetchDirectory(path)
+      if (!entries) continue
+      nextChildren[path] = entries
+      validDirs.add(path)
+      for (const entry of entries) if (entry.isDir) knownDirs.add(entry.path)
+    }
+    setChildrenByPath(nextChildren)
+    setExpanded(new Set([...mappedExpanded].filter((path) => validDirs.has(path))))
+    setFocusedDir((current) => !current || knownDirs.has(current) ? current : '')
+    void loadGitStatus()
+  }, [childrenByPath, expanded, fetchDirectory, loadGitStatus])
+
   useEffect(() => {
     setFiles([])
     setExpanded(new Set())
-    void loadRoot()
-    void loadGitStatus()
+    setChildrenByPath({})
+    void refreshTree()
     const interval = setInterval(loadGitStatus, 8000)
     return () => clearInterval(interval)
-  }, [loadRoot, loadGitStatus])
+    // RootSection is keyed by workspace ID, so initialize once per workspace.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ws.id])
 
   // Register per-section actions so the parent can route global new-file/refresh
   // triggers (command palette / SSE watcher) to the focused root.
   useEffect(() => {
     register(ws.id, {
-      refresh: () => { void loadRoot(); void loadGitStatus() },
+      refresh: () => { void refreshTree() },
       newFile: () => { onFocus(); setShowNew('file') },
       newFolder: () => { onFocus(); setShowNew('folder') },
     })
     return () => register(ws.id, null)
-  }, [register, ws.id, loadRoot, loadGitStatus, onFocus])
+  }, [register, ws.id, refreshTree, onFocus])
 
   const toggleExpand = (path: string) => {
     setExpanded((prev) => {
@@ -488,7 +531,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       alert(`Failed to create ${showNew === 'folder' ? 'folder' : 'file'}: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
       return
     }
-    setShowNew(null); setNewName(''); void loadRoot()
+    setShowNew(null); setNewName(''); void refreshTree()
   }
 
   const handlePaste = async (targetDir: string) => {
@@ -501,7 +544,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
         body: JSON.stringify({ src: clipboard.path, dst: dest }),
       })
       await ensureMutationOk(res)
-      void loadRoot()
+      void refreshTree()
     } catch (error) {
       alert(`Failed to copy: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
     }
@@ -521,7 +564,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       return
     }
     setFocusedDir((current) => current === path || current.startsWith(`${path}/`) ? '' : current)
-    void loadRoot()
+    void refreshTree()
   }
 
   const handleRename = (path: string) => {
@@ -547,7 +590,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     setFocusedDir((current) => current === renaming || current.startsWith(`${renaming}/`)
       ? `${newPath}${current.slice(renaming.length)}`
       : current)
-    setRenaming(null); setRenameName(''); void loadRoot()
+    setRenaming(null); setRenameName(''); void refreshTree({ oldPath: renaming, newPath })
   }
 
   useEffect(() => {
@@ -577,7 +620,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
           <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
             <IconBtn icon={FilePlus} title="New File" onClick={(e) => { e.stopPropagation(); onFocus(); setShowNew('file') }} />
             <IconBtn icon={FolderPlus} title="New Folder" onClick={(e) => { e.stopPropagation(); onFocus(); setShowNew('folder') }} />
-            <IconBtn icon={RefreshCw} title="Refresh" onClick={(e) => { e.stopPropagation(); void loadRoot(); void loadGitStatus() }} />
+            <IconBtn icon={RefreshCw} title="Refresh" onClick={(e) => { e.stopPropagation(); void refreshTree() }} />
             {canClose && <IconBtn icon={XIcon} title="Remove folder from workspace" onClick={(e) => { e.stopPropagation(); onClose() }} />}
           </div>
         </div>
@@ -610,7 +653,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
               <TreeNode
                 key={entry.path} entry={entry} depth={0} rootId={ws.id}
                 onSelect={selectFromRoot} onToggle={toggleExpand} expanded={expanded}
-                authFetch={wsFetch} onRefresh={() => { void loadRoot() }} selectedPath={selectedPath}
+                childrenByPath={childrenByPath} onLoadChildren={loadChildren} selectedPath={selectedPath}
                 gitMap={gitMap} presenceMap={presenceMap} clipboard={clipboard} setClipboard={setClipboard}
                 onPaste={(dir) => { void handlePaste(dir) }} onDelete={handleDelete} onRename={handleRename}
                 onFocusDir={setFocusedDir}
