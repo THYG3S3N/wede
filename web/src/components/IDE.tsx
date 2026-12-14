@@ -419,6 +419,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     else {
       fileWriteCountsRef.current.delete(key)
       if (pendingExternalReadsRef.current.has(key)) {
+        pendingExternalReadsRef.current.delete(key)
         queueMicrotask(() => reloadExternalFilesRef.current(wsId))
       }
     }
@@ -462,6 +463,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     const keys = new Set(tabsRef.current.filter((tab) => tab.workspaceId === wsId &&
       (tab.rel === rel || tab.rel?.startsWith(`${rel}/`))).map((tab) => tab.path))
     cancelAutoSaveForPaths(keys)
+    tabsRef.current = tabsRef.current.filter((tab) => !keys.has(tab.path))
     setTabs((prev) => prev.filter((tab) => !keys.has(tab.path)))
     setActiveTab((current) => current && keys.has(current) ? null : current)
     setExternalConflictWarnings((prev) => {
@@ -471,8 +473,6 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     })
     keys.forEach((key) => {
       pendingExternalReadsRef.current.delete(key)
-      externalReadInFlightRef.current.delete(key)
-      fileWriteCountsRef.current.delete(key)
     })
   }, [cancelAutoSaveForPaths])
 
@@ -482,7 +482,18 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     const remap = (rel: string) => `${newRel}${rel.slice(oldRel.length)}`
     const oldKeys = new Set(affected.map((tab) => tab.path))
     cancelAutoSaveForPaths(oldKeys)
+    oldKeys.forEach((key) => {
+      if (externalReadInFlightRef.current.has(key) || (fileWriteCountsRef.current.get(key) || 0) > 0) {
+        pendingExternalReadsRef.current.add(key)
+      }
+    })
     const keyMap = new Map(affected.map((tab) => [tab.path, fileKey(wsId, remap(tab.rel || ''))]))
+    tabsRef.current = tabsRef.current.map((tab) => {
+      const path = keyMap.get(tab.path)
+      if (!path) return tab
+      const rel = remap(tab.rel || '')
+      return { ...tab, path, rel, name: rel.split('/').pop() || rel }
+    })
     setTabs((prev) => prev.map((tab) => {
       const path = keyMap.get(tab.path)
       if (!path) return tab
@@ -497,12 +508,6 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       }
       return next
     })
-    for (const [oldKey, newKey] of keyMap) {
-      if (pendingExternalReadsRef.current.delete(oldKey)) pendingExternalReadsRef.current.add(newKey)
-      if (externalReadInFlightRef.current.delete(oldKey)) externalReadInFlightRef.current.add(newKey)
-      const count = fileWriteCountsRef.current.get(oldKey)
-      if (count) { fileWriteCountsRef.current.delete(oldKey); fileWriteCountsRef.current.set(newKey, count) }
-    }
   }, [cancelAutoSaveForPaths])
 
   const writeFileContent = useCallback(async (tab: Tab, content: string) => {
@@ -586,7 +591,8 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
           return
         }
 
-        setTabs((prev) => prev.map((tab) => tab.path === key
+        setTabs((prev) => prev.map((tab) => tab.path === key && tab.workspaceId === wsId && tab.rel === snapshot.rel &&
+          tab.content === snapshot.content && tab.originalContent === snapshot.originalContent
           ? { ...tab, content: data.content, originalContent: data.content, modified: false }
           : tab))
         clearExternalConflict(key)
@@ -595,6 +601,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       } finally {
         externalReadInFlightRef.current.delete(key)
         if (pendingExternalReadsRef.current.has(key) && (fileWriteCountsRef.current.get(key) || 0) === 0) {
+          pendingExternalReadsRef.current.delete(key)
           queueMicrotask(() => reloadExternalFilesRef.current(wsId))
         }
       }
@@ -667,11 +674,18 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
       try {
         const written = await writeFileContent(tab, content)
         if (!written) { setAutoSaveStatus(''); return }
+        const current = tabsRef.current.find((candidate) => candidate.path === tab.path &&
+          candidate.workspaceId === tab.workspaceId && candidate.rel === tab.rel)
+        if (!current) { setAutoSaveStatus(''); return }
         setTabs((prev) => prev.map((t) =>
-          t.path === tab.path ? { ...t, originalContent: content, modified: t.content !== content } : t
+          t.path === tab.path && t.workspaceId === tab.workspaceId && t.rel === tab.rel
+            ? { ...t, originalContent: content, modified: t.content !== content }
+            : t
         ))
-        setAutoSaveStatus('saved')
-        setTimeout(() => setAutoSaveStatus(''), 2000)
+        if (current.content === content) {
+          setAutoSaveStatus('saved')
+          setTimeout(() => setAutoSaveStatus(''), 2000)
+        } else setAutoSaveStatus('')
       } catch {
         setAutoSaveStatus('')
       }
