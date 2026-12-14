@@ -356,6 +356,11 @@ func proxyWSToServer(conn *websocket.Conn, proc *serverProc, done <-chan struct{
 		if err != nil {
 			return
 		}
+		msg, err = addPublishDiagnosticsCapability(msg)
+		if err != nil {
+			log.Printf("[lsp] invalid client JSON-RPC message: %v", err)
+			return
+		}
 
 		// Write Content-Length framed message to language server stdin.
 		header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(msg))
@@ -370,6 +375,78 @@ func proxyWSToServer(conn *websocket.Conn, proc *serverProc, done <-chan struct{
 			return
 		}
 	}
+}
+
+// addPublishDiagnosticsCapability adds the capability omitted by
+// codemirror-languageserver 1.22.0 to initialize requests. Other JSON-RPC
+// messages and all existing initialize capabilities are left unchanged.
+func addPublishDiagnosticsCapability(msg []byte) ([]byte, error) {
+	var request map[string]json.RawMessage
+	if err := json.Unmarshal(msg, &request); err != nil {
+		return nil, err
+	}
+	var method string
+	if err := json.Unmarshal(request["method"], &method); err != nil || method != "initialize" {
+		return msg, nil
+	}
+
+	var params map[string]json.RawMessage
+	if rawParams := request["params"]; len(rawParams) > 0 {
+		if err := json.Unmarshal(rawParams, &params); err != nil {
+			return nil, err
+		}
+	}
+	if params == nil {
+		params = make(map[string]json.RawMessage)
+	}
+	var capabilities map[string]json.RawMessage
+	if rawCapabilities := params["capabilities"]; len(rawCapabilities) > 0 {
+		if err := json.Unmarshal(rawCapabilities, &capabilities); err != nil {
+			return nil, err
+		}
+	}
+	if capabilities == nil {
+		capabilities = make(map[string]json.RawMessage)
+	}
+	var textDocument map[string]json.RawMessage
+	if rawTextDocument := capabilities["textDocument"]; len(rawTextDocument) > 0 {
+		if err := json.Unmarshal(rawTextDocument, &textDocument); err != nil {
+			return nil, err
+		}
+	}
+	if textDocument == nil {
+		textDocument = make(map[string]json.RawMessage)
+	}
+	if _, exists := textDocument["publishDiagnostics"]; exists {
+		return msg, nil
+	}
+	textDocument["publishDiagnostics"] = json.RawMessage(`{}`)
+	encoded, err := json.Marshal(textDocument)
+	if err != nil {
+		return nil, err
+	}
+	capabilities["textDocument"], err = json.Marshal(json.RawMessage(encoded))
+	if err != nil {
+		return nil, err
+	}
+	encoded, err = json.Marshal(capabilities)
+	if err != nil {
+		return nil, err
+	}
+	params["capabilities"], err = json.Marshal(json.RawMessage(encoded))
+	if err != nil {
+		return nil, err
+	}
+	request["params"], err = json.Marshal(json.RawMessage(mustMarshalJSON(params)))
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(request)
+}
+
+func mustMarshalJSON(v any) []byte {
+	data, _ := json.Marshal(v)
+	return data
 }
 
 // proxyServerToWS reads LSP Content-Length framed messages from the language
