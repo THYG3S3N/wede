@@ -94,6 +94,7 @@ interface FloatingTerminalsProps {
 export default function FloatingTerminals({ token, workspaceId, term, onDock, sendWindow, onWindow }: FloatingTerminalsProps) {
   const { terminalTheme } = useTheme()
   const { terminals, addTerminal, closeTerminal, clearInitial, renameTerminal, autoNameTerminal, termRefs } = term
+  const { terminalError } = term
   const [geos, setGeos] = useState<Record<number, Geo>>({})
   const geosRef = useRef(geos)
   const zRef = useRef(20)
@@ -155,7 +156,7 @@ export default function FloatingTerminals({ token, workspaceId, term, onDock, se
         return (
           <FloatingWindow key={t.id} geo={geo} title={t.name} focused={geo.z === topZ}
             onFocus={() => focus(t.id)} onMove={(x, y) => move(t.id, x, y)} onResize={(w, h) => resize(t.id, w, h)}
-            onClose={() => closeTerminal(t.id)} onRename={(name) => renameTerminal(t.id, name)}>
+            onClose={() => { void closeTerminal(t.id) }} onRename={(name) => renameTerminal(t.id, name)}>
             <Terminal
               ref={(r) => { if (r) termRefs.current[t.id] = r; else delete termRefs.current[t.id] }}
               token={token} workspaceId={workspaceId} sessionId={`term-${t.id}`} visible terminalTheme={terminalTheme}
@@ -164,6 +165,7 @@ export default function FloatingTerminals({ token, workspaceId, term, onDock, se
           </FloatingWindow>
         )
       })}
+      {terminalError && <div role="alert" className="absolute bottom-3 left-1/2 -translate-x-1/2 pointer-events-auto px-3 py-1 text-xs text-red bg-bg-secondary border border-border rounded">{terminalError}</div>}
     </div>
   )
 }

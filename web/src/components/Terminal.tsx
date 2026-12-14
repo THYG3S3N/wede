@@ -23,6 +23,8 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
   const fitRef = useRef<FitAddon | null>(null)
   const reconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
+  const lifecycleRef = useRef(0)
+  const initialSentRef = useRef(false)
   const ranInitialRef = useRef(false)
   // Keep the latest onTitle callback in a ref so the PTY title handler (wired once
   // in the setup effect below) always calls the current one without re-running setup.
@@ -39,12 +41,10 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
   }), [])
 
   useEffect(() => {
-    mountedRef.current = true
-    return () => { mountedRef.current = false }
-  }, [])
-
-  useEffect(() => {
     if (!containerRef.current || !token || termRef.current) return
+    mountedRef.current = true
+    const lifecycle = ++lifecycleRef.current
+    let disposed = false
 
     const term = new XTerminal({
       cursorBlink: true,
@@ -83,7 +83,7 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
     const sid = sessionId || token
 
     function connect(isReconnect: boolean) {
-      if (!mountedRef.current) return
+      if (disposed || !mountedRef.current || lifecycleRef.current !== lifecycle) return
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       // In dev mode (Vite on 5173), connect directly to backend on 9090
@@ -106,6 +106,7 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
       wsRef.current = ws
 
       ws.onopen = () => {
+        if (disposed || lifecycleRef.current !== lifecycle || wsRef.current !== ws) { ws.close(); return }
         if (isReconnect) {
           // Clear screen before replay — the server sends scrollback
           term.clear()
@@ -113,8 +114,9 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
         ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
         // Run a one-shot task command once the PTY is connected (fresh sessions
         // only; a small delay lets the shell print its prompt first).
-        if (!isReconnect && !ranInitialRef.current && initialCommand) {
+        if (!isReconnect && !initialSentRef.current && initialCommand) {
           ranInitialRef.current = true
+          initialSentRef.current = true
           const cmd = initialCommand
           setTimeout(() => {
             if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -123,9 +125,15 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
             onInitialRun?.()
           }, 350)
         }
+        if (initialCommand && !initialSentRef.current) {
+          ranInitialRef.current = true
+          initialSentRef.current = true
+          onInitialRun?.()
+        }
       }
 
       ws.onmessage = (event: MessageEvent) => {
+        if (disposed || lifecycleRef.current !== lifecycle || wsRef.current !== ws) return
         if (event.data instanceof ArrayBuffer) {
           term.write(new Uint8Array(event.data))
         } else {
@@ -136,7 +144,7 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
       ws.onerror = () => {}
 
       ws.onclose = () => {
-        if (!mountedRef.current) return
+        if (disposed || !mountedRef.current || lifecycleRef.current !== lifecycle) return
         // Only reconnect if this is still the active WebSocket
         if (wsRef.current !== ws) return
         wsRef.current = null
@@ -146,9 +154,9 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
 
     let reconnectDelay = 1000
     function scheduleReconnect() {
-      if (!mountedRef.current) return
+      if (disposed || !mountedRef.current) return
       reconnectRef.current = setTimeout(() => {
-        if (!mountedRef.current) return
+        if (disposed || !mountedRef.current || lifecycleRef.current !== lifecycle) return
         connect(true)
         reconnectDelay = Math.min(reconnectDelay * 1.5, 10000)
       }, reconnectDelay)
@@ -174,16 +182,22 @@ export default forwardRef<TerminalHandle, TerminalProps>(function Terminal({ tok
     ro.observe(containerRef.current)
 
     return () => {
+      disposed = true
       mountedRef.current = false
+      lifecycleRef.current++
       if (reconnectRef.current) clearTimeout(reconnectRef.current)
       ro.disconnect()
-      if (wsRef.current) wsRef.current.close()
+      if (wsRef.current) { wsRef.current.onclose = null; wsRef.current.close() }
       term.dispose()
       termRef.current = null
       wsRef.current = null
       fitRef.current = null
     }
   }, [token, sessionId, workspaceId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (termRef.current && fontSize) termRef.current.options.fontSize = fontSize
+  }, [fontSize])
 
   // Update theme dynamically
   useEffect(() => {

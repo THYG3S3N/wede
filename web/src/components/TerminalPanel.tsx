@@ -22,6 +22,7 @@ interface TerminalPanelProps {
 export default function TerminalPanel({ token, workspaceId, term, visible, isFullscreen, onToggleFullscreen, onPopOut, isMobile }: TerminalPanelProps) {
   const { terminalTheme } = useTheme()
   const { terminals, activeId, setActiveId, addTerminal, closeTerminal, clearInitial, renameTerminal, autoNameTerminal, termRefs } = term
+  const { terminalError } = term
 
   // Inline rename: double-click a tab to edit its name.
   const [editingId, setEditingId] = useState<number | null>(null)
@@ -74,14 +75,12 @@ export default function TerminalPanel({ token, workspaceId, term, visible, isFul
                 ) : (
                   <span onDoubleClick={(e) => { e.stopPropagation(); startRename(t) }} title="Double-click to rename">{t.name}</span>
                 )}
-                {terminals.length > 1 && (
-                  <span
-                    onClick={(e) => { e.stopPropagation(); closeTerminal(t.id) }}
+                <span
+                    onClick={(e) => { e.stopPropagation(); void closeTerminal(t.id) }}
                     className="ml-0.5 w-4 h-4 flex items-center justify-center rounded text-text-muted hover:text-text-primary hover:bg-bg-active transition-colors"
                   >
                     <X className="w-2.5 h-2.5" />
                   </span>
-                )}
               </button>
             )
           })}
@@ -133,6 +132,7 @@ export default function TerminalPanel({ token, workspaceId, term, visible, isFul
         ))}
       </div>
 
+      {terminalError && <div role="alert" className="px-3 py-1 text-xs text-red bg-bg-secondary">{terminalError}</div>}
       {isMobile && <TerminalToolbar onSend={handleToolbarSend} />}
     </div>
   )

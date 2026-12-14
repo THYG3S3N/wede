@@ -199,6 +199,12 @@ func main() {
 	protected.HandleFunc("GET /api/workspaces/{id}/watch", rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Watcher().HandleSSE }))
 	// terminal (shared PTY sessions per workspace) + lsp (language servers per workspace)
 	protected.HandleFunc("GET /api/workspaces/{id}/terminal/sessions", rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Terminal().ListSessions }))
+	protected.Handle("DELETE /api/workspaces/{id}/terminal/sessions/{sessionId}", re(rs(func(ws *workspace.Workspace) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			ws.Terminal().CloseSession(r.PathValue("sessionId"))
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})))
 	protected.Handle("GET /api/workspaces/{id}/terminal", re(rs(func(ws *workspace.Workspace) http.HandlerFunc { return ws.Terminal().HandleWS }))) // viewers get no shell
 	// Tasks (~/.wede/tasks.json + trusted project .wede/tasks.json) — run client-side
 	// in a terminal, which is itself editor-gated.
