@@ -144,7 +144,7 @@ func (p *serverProc) kill() {
 type Handler struct {
 	ws       WorkspaceProvider
 	mu       sync.Mutex
-	servers  map[serverKey]*serverProc
+	servers  map[*serverProc]struct{}
 	upgrader websocket.Upgrader
 }
 
@@ -154,7 +154,7 @@ func New(ws WorkspaceProvider, allowedOrigins string) *Handler {
 	allowed := parseOrigins(allowedOrigins)
 	h := &Handler{
 		ws:      ws,
-		servers: make(map[serverKey]*serverProc),
+		servers: make(map[*serverProc]struct{}),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool {
 				return checkOrigin(r, allowed)
@@ -166,9 +166,9 @@ func New(ws WorkspaceProvider, allowedOrigins string) *Handler {
 	ws.OnChange(func(string) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		for k, p := range h.servers {
+		for p := range h.servers {
 			p.kill()
-			delete(h.servers, k)
+			delete(h.servers, p)
 		}
 	})
 	return h
@@ -191,9 +191,9 @@ func AvailableServers() map[string]string {
 func (h *Handler) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for k, p := range h.servers {
+	for p := range h.servers {
 		p.kill()
-		delete(h.servers, k)
+		delete(h.servers, p)
 	}
 }
 
@@ -265,9 +265,7 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	workspaceDir := h.ws.Current()
-	key := serverKey{workspace: workspaceDir, lang: lang}
-
-	proc, err := h.getOrStartServer(key, binPath, ls.args, workspaceDir)
+	proc, err := h.getOrStartServer(serverKey{workspace: workspaceDir, lang: lang}, binPath, ls.args, workspaceDir)
 	if err != nil {
 		log.Printf("[lsp] failed to start %s: %v", ls.bin, err)
 		sendNotification(conn, "window/showMessage", map[string]any{
@@ -283,6 +281,7 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	connClosed := make(chan struct{})
 	go func() {
 		defer close(connClosed)
+		defer conn.Close() // Unblock the WebSocket reader if the child exits first.
 		if err := proxyServerToWS(proc, conn); err != nil {
 			log.Printf("[lsp] server→ws error: %v", err)
 		}
@@ -290,6 +289,8 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Forward WebSocket messages → server stdin (this goroutine).
 	proxyWSToServer(conn, proc, connClosed)
+	proc.kill()
+	conn.Close()
 	log.Printf("[lsp] ws disconnected: lang=%s", lang)
 }
 
@@ -297,17 +298,6 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) getOrStartServer(key serverKey, binPath string, args []string, workspaceDir string) (*serverProc, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-
-	if p, ok := h.servers[key]; ok {
-		// Verify the process is still alive by checking if done is closed.
-		select {
-		case <-p.done:
-			// Process exited; fall through to restart.
-			delete(h.servers, key)
-		default:
-			return p, nil
-		}
-	}
 
 	cmdArgs := append([]string{}, args...)
 	cmd := exec.Command(binPath, cmdArgs...)
@@ -334,16 +324,14 @@ func (h *Handler) getOrStartServer(key serverKey, binPath string, args []string,
 		stdout: bufio.NewReader(stdoutPipe),
 		done:   make(chan struct{}),
 	}
-	h.servers[key] = p
+	h.servers[p] = struct{}{}
 
 	// Reap the process when it exits.
 	go func() {
 		cmd.Wait() //nolint:errcheck
 		close(p.done)
 		h.mu.Lock()
-		if h.servers[key] == p {
-			delete(h.servers, key)
-		}
+		delete(h.servers, p)
 		h.mu.Unlock()
 		log.Printf("[lsp] server exited: lang=%s", key.lang)
 	}()

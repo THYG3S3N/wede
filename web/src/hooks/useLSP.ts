@@ -60,11 +60,12 @@ export interface UseLSPParams {
   authFetch: AuthFetch | null | undefined
   lspEnabled: boolean
   workspaceId: string | null | undefined
+  workspaceRoot: string | null | undefined
 }
 
 type LspExtension = (Extension | StateField<string>)[]
 
-export function useLSP({ file, token, authFetch, lspEnabled, workspaceId }: UseLSPParams) {
+export function useLSP({ file, token, authFetch, lspEnabled, workspaceId, workspaceRoot }: UseLSPParams) {
   const [available, setAvailable] = useState<Record<string, boolean> | null>(null) // null = not yet fetched
   // Effective extension→language map: built-ins plus any servers added via
   // ~/.wede/lsp.json (reported by the backend), so config languages just work.
@@ -95,21 +96,28 @@ export function useLSP({ file, token, authFetch, lspEnabled, workspaceId }: UseL
     if (!lang || !available[lang]) return null
 
     const wsUrl = buildWsUrl(lang, token, workspaceId)
-    const documentUri = `file://${filePath}`
+    const rootPath = workspaceRoot || '/'
+    const absoluteRoot = rootPath.startsWith('/') ? rootPath : `/${rootPath}`
+    const absoluteDocumentPath = filePath.startsWith('/')
+      ? filePath
+      : `${absoluteRoot.replace(/\/+$/, '')}/${filePath}`
+    const fileUri = (path: string) => `file://${path.split('/').map((part, index) => index === 0 ? '' : encodeURIComponent(part)).join('/')}`
+    const rootUri = fileUri(absoluteRoot.replace(/\/+$/, '') || '/')
+    const documentUri = fileUri(absoluteDocumentPath)
 
     try {
       return languageServer({
         serverUri: wsUrl as `ws://${string}` | `wss://${string}`,
-        rootUri: null,
+        rootUri,
         documentUri,
         languageId: lang,
-        workspaceFolders: null,
+        workspaceFolders: [{ uri: rootUri, name: absoluteRoot.split('/').filter(Boolean).pop() || 'workspace' }],
       })
     } catch (err) {
       console.warn('[lsp] failed to create extension:', err)
       return null
     }
-  }, [filePath, lspEnabled, available, extMap, token, workspaceId])
+  }, [filePath, lspEnabled, available, extMap, token, workspaceId, workspaceRoot])
 
   return { extension, available }
 }

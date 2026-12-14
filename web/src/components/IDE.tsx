@@ -1015,6 +1015,8 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     authFetch,
     lspEnabled: editorSettings.lsp ?? true,
     workspaceId,
+    workspaceRoot: (workspacesApi?.workspaces || []).find((w) => w.id === workspaceId)?.root
+      || (workspacesApi?.workspaces || []).find((w) => w.id === workspaceId)?.path,
   })
 
   // Collaborative editing for the active text file (CRDT via the doc WS).
