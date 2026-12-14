@@ -248,13 +248,17 @@ interface TreeNodeProps {
   onPaste: (dir: string) => void
   onDelete: (path: string) => void
   onRename: (path: string) => void
-  onFocusDir: (path: string) => void
   onFocusEntry: (path: string) => void
-  focusedDir: string
   onOpenTerminal?: (wsId: string, path: string) => void
   onDropPath: (event: DragEvent, targetDir: string) => void
   onUpload: (targetDir: string) => void
   onDownload: (path: string) => void
+  onCreate: (type: 'file' | 'folder', destination: string) => void
+  creation: { type: 'file' | 'folder'; destination: string } | null
+  newName: string
+  onNewNameChange: (value: string) => void
+  onCreateSubmit: (event: FormEvent<HTMLFormElement>) => void
+  onCreateCancel: () => void
   workspaceRoot: string
   onSelectionClick: (path: string, ctrl: boolean, shift: boolean) => boolean
   onSelectionContext: (path: string) => void
@@ -265,13 +269,14 @@ interface TreeNodeProps {
 function TreeNode({
   entry, depth, rootId, onSelect, onToggle, expanded, childrenByPath, onLoadChildren,
   selectedPath, selectedPaths, gitMap, presenceMap, onClipboard,
-  onPaste, onDelete, onRename, onFocusDir, onFocusEntry, focusedDir, onOpenTerminal, onDropPath, onUpload, onDownload,
-  workspaceRoot, onSelectionClick, onSelectionContext, onDragPaths,
+  onPaste, onDelete, onRename, onFocusEntry, onOpenTerminal, onDropPath, onUpload, onDownload,
+  workspaceRoot, onSelectionClick, onSelectionContext, onDragPaths, onCreate,
+  creation, newName, onNewNameChange, onCreateSubmit, onCreateCancel,
 }: TreeNodeProps) {
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null)
   const isOpen     = expanded.has(entry.path)
   const isSelected = entry.isDir
-    ? focusedDir === entry.path
+    ? selectedPaths.has(entry.path)
     : selectedPath === fileKey(rootId, entry.path)
   const isMultiSelected = selectedPaths.has(entry.path)
   const gitStatus  = gitMap?.[entry.path]
@@ -287,13 +292,8 @@ function TreeNode({
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
     onFocusEntry(entry.path)
     if (onSelectionClick(entry.path, event.metaKey || event.ctrlKey, event.shiftKey)) return
-    if (entry.isDir) {
-      onToggle(entry.path)
-      onFocusDir(entry.path)
-    } else {
-      onFocusDir(entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : '')
-      onSelect(entry) // single click → preview tab
-    }
+    if (entry.isDir) onToggle(entry.path)
+    else onSelect(entry) // single click → preview tab
   }
 
   // Double-click pins the file as a permanent (non-preview) tab, like VS Code.
@@ -312,6 +312,9 @@ function TreeNode({
     { label: 'Copy Path', icon: Copy, action: () => { void copyTextToClipboard(`${workspaceRoot.replace(/[\\/]+$/, '')}/${entry.path}`) } },
     { label: 'Copy Relative Path', icon: Copy, action: () => { void copyTextToClipboard(entry.path) } },
     ...(entry.isDir ? [
+      { label: 'New File', icon: FilePlus, action: () => onCreate('file', entry.path) },
+      { label: 'New Folder', icon: FolderPlus, action: () => onCreate('folder', entry.path) },
+      { separator: true },
       { label: 'Paste', icon: Clipboard, action: () => onPaste(entry.path) },
       { label: 'Upload', icon: Upload, action: () => onUpload(entry.path) },
     ] : []),
@@ -401,6 +404,16 @@ function TreeNode({
 
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} items={contextItems} onClose={() => setCtx(null)} />}
 
+      {entry.isDir && creation?.destination === entry.path && (
+        <InlineInput
+          placeholder={creation.type === 'file' ? 'filename.ext' : 'folder-name'}
+          value={newName}
+          onChange={onNewNameChange}
+          onSubmit={onCreateSubmit}
+          onBlur={onCreateCancel}
+        />
+      )}
+
       {entry.isDir && isOpen && Array.isArray(children) && children.length > 0 && (
         <div className="relative">
           {children.map((child) => (
@@ -410,9 +423,7 @@ function TreeNode({
               childrenByPath={childrenByPath} onLoadChildren={onLoadChildren} selectedPath={selectedPath}
               selectedPaths={selectedPaths} gitMap={gitMap} presenceMap={presenceMap} onClipboard={onClipboard}
               onPaste={onPaste} onDelete={onDelete} onRename={onRename}
-              onFocusDir={onFocusDir}
               onFocusEntry={onFocusEntry}
-              focusedDir={focusedDir}
               onOpenTerminal={onOpenTerminal}
               onDropPath={onDropPath}
               onUpload={onUpload}
@@ -421,6 +432,12 @@ function TreeNode({
               onSelectionClick={onSelectionClick}
               onSelectionContext={onSelectionContext}
               onDragPaths={onDragPaths}
+              onCreate={onCreate}
+              creation={creation}
+              newName={newName}
+              onNewNameChange={onNewNameChange}
+              onCreateSubmit={onCreateSubmit}
+              onCreateCancel={onCreateCancel}
             />
           ))}
         </div>
@@ -502,16 +519,14 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [childrenByPath, setChildrenByPath] = useState<Record<string, TreeEntry[]>>({})
   const loadingDirs = useRef(new Set<string>())
-  const [showNew, setShowNew] = useState<'file' | 'folder' | null>(null)
+  const [creation, setCreation] = useState<{ type: 'file' | 'folder'; destination: string } | null>(null)
   const [newName, setNewName] = useState('')
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null)
   const [gitMap, setGitMap] = useState<GitMap>({})
   const [renaming, setRenaming] = useState<string | null>(null)
   const [renameName, setRenameName] = useState('')
   const [confirmDelete, setConfirmDelete] = useState<string[] | null>(null)
-  const [focusedDir, setFocusedDir] = useState('')
   const [focusedEntry, setFocusedEntry] = useState('')
-  const focusedDirRef = useRef('')
   const focusedEntryRef = useRef('')
   const clipboardRef = useRef<ClipboardState | null>(null)
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set())
@@ -524,11 +539,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const treeRef = useRef<HTMLDivElement>(null)
   const refreshRequest = useRef(0)
 
-  const updateFocusedDir = useCallback((next: string | ((current: string) => string)) => {
-    const value = typeof next === 'function' ? next(focusedDirRef.current) : next
-    focusedDirRef.current = value
-    setFocusedDir(value)
-  }, [])
   const updateFocusedEntry = useCallback((next: string | ((current: string) => string)) => {
     const value = typeof next === 'function' ? next(focusedEntryRef.current) : next
     focusedEntryRef.current = value
@@ -581,7 +591,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       : childrenByPath
     if (renamed) {
       setExpanded(mappedExpanded)
-      updateFocusedDir((current) => remap(current))
     }
 
     const rootEntries = await fetchDirectory('')
@@ -608,7 +617,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     const candidates = new Set([
       ...selectedPathsRef.current,
       focusedEntryRef.current,
-      focusedDirRef.current,
       selectionAnchorRef.current || '',
       ...(clipboardRef.current?.entries.map((entry) => entry.path) || []),
     ])
@@ -631,7 +639,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     selectedPathsRef.current = new Set(validSelection)
     setSelectedPaths(selectedPathsRef.current)
     updateFocusedEntry((current) => current && (!candidates.has(current) || availableEntries.has(current)) ? current : '')
-    updateFocusedDir((current) => !current ? '' : !candidates.has(current) ? current : availableEntries.get(current)?.isDir ? current : '')
     if (selectionAnchorRef.current && !isPathStillValid(selectionAnchorRef.current)) selectionAnchorRef.current = null
     const currentClipboard = clipboardRef.current
     if (currentClipboard) {
@@ -639,7 +646,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       updateClipboard(entries.length ? { ...currentClipboard, entries } : null)
     }
     void loadGitStatus()
-  }, [childrenByPath, expanded, fetchDirectory, loadGitStatus, updateClipboard, updateFocusedDir, updateFocusedEntry])
+  }, [childrenByPath, expanded, fetchDirectory, loadGitStatus, updateClipboard, updateFocusedEntry])
 
   const visibleEntries = useMemo(() => visibleTreeEntries(files, expanded, childrenByPath), [files, expanded, childrenByPath])
   const commitSelection = useCallback((paths: string[], anchor?: string | null) => {
@@ -686,6 +693,17 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   }, [selectedActionPaths, files, childrenByPath, updateClipboard])
   const getDragPaths = useCallback((path: string) => selectedActionPaths(path), [selectedActionPaths])
 
+  const beginCreate = useCallback((type: 'file' | 'folder', destination: string) => {
+    onFocus()
+    if (collapsed) onToggleCollapse()
+    if (destination) {
+      setExpanded((current) => new Set(current).add(destination))
+      loadChildren(destination)
+    }
+    setNewName('')
+    setCreation({ type, destination })
+  }, [onFocus, collapsed, onToggleCollapse, loadChildren])
+
   const movePaths = async (paths: string[], targetDir: string, explicitNewPath?: string, consumeCutClipboard = false) => {
     const sources = normalizeSelectedPaths(paths, files, childrenByPath)
     const renames: { oldPath: string; newPath: string }[] = []
@@ -717,7 +735,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       }
     }
     if (renames.length) {
-      updateFocusedDir((current) => remapPath(current, renames))
       updateFocusedEntry((current) => remapPath(current, renames))
       const selected = [...selectedPathsRef.current].map((path) => remapPath(path, renames))
       selectedPathsRef.current = new Set(selected)
@@ -752,12 +769,11 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   useEffect(() => {
     register(ws.id, {
       refresh: () => { void refreshTree() },
-      newFile: () => { onFocus(); setShowNew('file') },
-      newFolder: () => { onFocus(); setShowNew('folder') },
-      resetDestination: () => updateFocusedDir(''),
+      newFile: () => beginCreate('file', ''),
+      newFolder: () => beginCreate('folder', ''),
     })
     return () => register(ws.id, null)
-  }, [register, ws.id, refreshTree, onFocus])
+  }, [register, ws.id, refreshTree, onFocus, beginCreate])
 
   const toggleExpand = (path: string) => {
     setExpanded((prev) => {
@@ -772,18 +788,20 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const handleCreate = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     if (!newName.trim()) return
-    const base = focusedDir ? `${focusedDir}/` : ''
+    const request = creation
+    if (!request) return
+    const base = request.destination ? `${request.destination}/` : ''
     try {
       const res = await wsFetch('/api/files/create', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: base + newName, isDir: showNew === 'folder' }),
+        body: JSON.stringify({ path: base + newName, isDir: request.type === 'folder' }),
       })
       await ensureMutationOk(res)
     } catch (error) {
-      alert(`Failed to create ${showNew === 'folder' ? 'folder' : 'file'}: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
+      alert(`Failed to create ${request.type === 'folder' ? 'folder' : 'file'}: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
       return
     }
-    setShowNew(null); setNewName(''); void refreshTree()
+    setCreation(null); setNewName(''); void refreshTree()
   }
 
   const handlePaste = async (targetDir: string) => {
@@ -915,7 +933,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     }
     if (deleted) {
       const isDeleted = (candidate: string) => deletedPaths.some((path) => candidate === path || candidate.startsWith(`${path}/`))
-      updateFocusedDir((current) => isDeleted(current) ? '' : current)
       updateFocusedEntry((current) => isDeleted(current) ? '' : current)
       if (selectionAnchorRef.current && isDeleted(selectionAnchorRef.current)) selectionAnchorRef.current = null
       commitSelection([...selectedPathsRef.current].filter((path) => !isDeleted(path)))
@@ -963,12 +980,13 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
         handleClipboard(key === 'x' ? 'cut' : 'copy', rel)
       } else if (key === 'v' && clipboard?.entries.length) {
         e.preventDefault()
-        void handlePaste(focusedDir)
+        const selected = findTreeEntry(files, childrenByPath, focusedEntry)
+        void handlePaste(selected?.isDir && selectedPathsRef.current.has(focusedEntry) ? focusedEntry : '')
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [clipboard, focusedDir, focusedEntry, files, childrenByPath, handleClipboard, handleDelete]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [clipboard, focusedEntry, files, childrenByPath, handleClipboard, handleDelete]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectFromRoot = useCallback((entry: TreeEntry, opts?: { preview?: boolean }) => {
     onFileSelect({ ...entry, workspaceId: ws.id, rel: entry.path }, opts)
@@ -988,14 +1006,15 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
       {/* Root header — only shown when multiple roots are open (VS Code parity). */}
       {showHeader && (
         <div className={`group flex items-center min-h-[36px] px-2.5 sticky top-0 z-10 cursor-pointer select-none ${active ? 'bg-accent/10' : 'bg-bg-secondary hover:bg-bg-hover/60'}`}
-          onClick={() => { updateFocusedDir(''); onToggleCollapse() }}>
+          onClick={() => onToggleCollapse()}
+          onContextMenu={(event) => { event.preventDefault(); setRootContext({ x: event.clientX, y: event.clientY }) }}>
           <span className="w-[18px] h-[18px] flex items-center justify-center shrink-0">
             {collapsed ? <ChevronRight className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} /> : <ChevronDown className={`w-[18px] h-[18px] ${active ? 'text-accent' : 'text-text-muted'}`} />}
           </span>
           <span className={`text-[16px] font-semibold tracking-wide truncate flex-1 ${active ? 'text-accent' : 'text-text-secondary'}`} title={ws.root}>{ws.name}</span>
           <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-            <IconBtn icon={FilePlus} title="New File" onClick={(e) => { e.stopPropagation(); onFocus(); setShowNew('file') }} />
-            <IconBtn icon={FolderPlus} title="New Folder" onClick={(e) => { e.stopPropagation(); onFocus(); setShowNew('folder') }} />
+            <IconBtn icon={FilePlus} title="New File" onClick={(e) => { e.stopPropagation(); beginCreate('file', '') }} />
+            <IconBtn icon={FolderPlus} title="New Folder" onClick={(e) => { e.stopPropagation(); beginCreate('folder', '') }} />
             <IconBtn icon={RefreshCw} title="Refresh" onClick={(e) => { e.stopPropagation(); void refreshTree() }} />
             {canClose && <IconBtn icon={XIcon} title="Remove folder from workspace" onClick={(e) => { e.stopPropagation(); onClose() }} />}
           </div>
@@ -1004,15 +1023,6 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
 
       {!isCollapsed && (
         <>
-          {showNew && (
-            <InlineInput
-              placeholder={showNew === 'file' ? 'filename.ext' : 'folder-name'}
-              value={newName}
-              onChange={setNewName}
-              onSubmit={(e) => { void handleCreate(e) }}
-              onBlur={() => { setShowNew(null); setNewName('') }}
-            />
-          )}
           {uploadStatus && (
             <div className="px-3 py-1.5 text-[11px] text-text-secondary break-words" role="status" aria-live="polite">
               {uploadStatus}
@@ -1027,22 +1037,27 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
               onBlur={() => setRenaming(null)}
             />
           )}
-          <div ref={treeRef} tabIndex={0} className="py-0.5 outline-none" onClick={(event) => {
+          <div ref={treeRef} tabIndex={0} className="py-0.5 outline-none"
+            onDragOver={(event) => { if (event.target === event.currentTarget) { event.preventDefault(); event.dataTransfer.dropEffect = 'move' } }}
+            onDrop={(event) => { if (event.target === event.currentTarget) { event.preventDefault(); handleDropPath(event, '') } }}
+            onContextMenu={(event) => {
+            if (event.target === event.currentTarget) { event.preventDefault(); setRootContext({ x: event.clientX, y: event.clientY }) }
+          }} onClick={(event) => {
             treeRef.current?.focus()
-            if (event.target === event.currentTarget) { updateFocusedDir(''); updateFocusedEntry('') }
+            if (event.target === event.currentTarget) updateFocusedEntry('')
           }}>
             {selectedPaths.size > 1 && (
               <div className="px-3 py-1 text-[10px] text-accent" role="status">{selectedPaths.size} items selected</div>
             )}
-            <div
-              className="mx-1 mb-0.5 flex h-[24px] items-center gap-1.5 rounded px-2 text-[11px] text-text-muted hover:bg-bg-hover"
-              onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move' }}
-              onDrop={(event) => { event.preventDefault(); handleDropPath(event, '') }}
-              onContextMenu={(event) => { event.preventDefault(); setRootContext({ x: event.clientX, y: event.clientY }) }}
-              onClick={() => { updateFocusedDir(''); updateFocusedEntry(''); treeRef.current?.focus() }}
-            >
-              <Folder className="h-3.5 w-3.5 text-yellow/70" /> Project root
-            </div>
+            {creation?.destination === '' && (
+              <InlineInput
+                placeholder={creation.type === 'file' ? 'filename.ext' : 'folder-name'}
+                value={newName}
+                onChange={setNewName}
+                onSubmit={(e) => { void handleCreate(e) }}
+                onBlur={() => { setCreation(null); setNewName('') }}
+              />
+            )}
             {files.map((entry) => (
               <TreeNode
                 key={entry.path} entry={entry} depth={0} rootId={ws.id}
@@ -1050,8 +1065,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
                 childrenByPath={childrenByPath} onLoadChildren={loadChildren} selectedPath={selectedPath}
                 selectedPaths={selectedPaths} gitMap={gitMap} presenceMap={presenceMap} onClipboard={handleClipboard}
                 onPaste={(dir) => { void handlePaste(dir) }} onDelete={handleDelete} onRename={handleRename}
-                onFocusDir={updateFocusedDir} onFocusEntry={updateFocusedEntry}
-                focusedDir={focusedDir}
+                onFocusEntry={updateFocusedEntry}
                 onOpenTerminal={onOpenTerminal}
                 onDropPath={handleDropPath}
                 onUpload={chooseUploadTarget}
@@ -1060,20 +1074,32 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
                 onSelectionClick={handleSelectionClick}
                 onSelectionContext={handleSelectionContext}
                 onDragPaths={getDragPaths}
+                onCreate={beginCreate}
+                creation={creation}
+                newName={newName}
+                onNewNameChange={setNewName}
+                onCreateSubmit={(e) => { void handleCreate(e) }}
+                onCreateCancel={() => { setCreation(null); setNewName('') }}
               />
             ))}
             {files.length === 0 && (
               <div className="px-3 py-1.5 text-[11px] text-text-muted italic">empty</div>
             )}
           </div>
-          {rootContext && <ContextMenu
-            x={rootContext.x}
-            y={rootContext.y}
-            items={[{ label: 'Upload', icon: Upload, action: () => chooseUploadTarget('') }]}
-            onClose={() => setRootContext(null)}
-          />}
         </>
       )}
+
+      {rootContext && <ContextMenu
+        x={rootContext.x}
+        y={rootContext.y}
+        items={[
+          { label: 'New File', icon: FilePlus, action: () => beginCreate('file', '') },
+          { label: 'New Folder', icon: FolderPlus, action: () => beginCreate('folder', '') },
+          { separator: true },
+          { label: 'Upload', icon: Upload, action: () => chooseUploadTarget('') },
+        ]}
+        onClose={() => setRootContext(null)}
+      />}
 
       {confirmDelete && (
         <ConfirmDialog
@@ -1105,6 +1131,7 @@ export interface FileExplorerProps {
 /* ── Main explorer: renders every open workspace as a root section. ── */
 export default function FileExplorer({ authFetch, workspaces = [], workspaceId, onFileSelect, selectedPath, onRegisterActions, onAddFolder, onCloseWorkspace, roster = [], onOpenTerminal, onDeletePath, onDeletedPath, onPathRenamed }: FileExplorerProps) {
   const [focusedRoot, setFocusedRoot] = useState<string | null>(null)
+  const [workspaceContext, setWorkspaceContext] = useState<{ x: number; y: number } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(workspaces.filter((ws) => ws.id !== workspaceId).map((ws) => ws.id)))
   const sectionActions = useRef<Record<string, ExplorerActions>>({})
 
@@ -1115,9 +1142,9 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
 
   const roots = workspaces
   const rootIds = roots.map((ws) => ws.id).join('\0')
-  const activeRoot = (focusedRoot && roots.some((r) => r.id === focusedRoot))
-    ? focusedRoot
-    : workspaceId && roots.some((r) => r.id === workspaceId) ? workspaceId : roots[0]?.id
+  const activeRoot = workspaceId && roots.some((r) => r.id === workspaceId)
+    ? workspaceId
+    : focusedRoot && roots.some((r) => r.id === focusedRoot) ? focusedRoot : roots[0]?.id
 
   useEffect(() => {
     setCollapsed(new Set(rootIds.split('\0').filter((id) => id && id !== workspaceId)))
@@ -1130,7 +1157,6 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
       refresh: () => Object.values(sectionActions.current).forEach((a) => a?.refresh?.()),
       newFile: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFile?.(),
       newFolder: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFolder?.(),
-      resetDestination: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.resetDestination?.(),
     })
   }, [onRegisterActions, activeRoot])
 
@@ -1143,23 +1169,31 @@ export default function FileExplorer({ authFetch, workspaces = [], workspaceId, 
   return (
     <div className="h-full flex flex-col bg-bg-secondary overflow-hidden">
       {/* Header — single root shows the folder name; multi-root shows "Explorer". */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border shrink-0">
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border shrink-0"
+        onContextMenu={(event) => { event.preventDefault(); setWorkspaceContext({ x: event.clientX, y: event.clientY }) }}>
         <span className={`text-[16px] font-semibold truncate ${roots.length === 1 && roots[0].id === workspaceId ? 'text-accent' : 'text-text-secondary'}`}>
           {roots.length === 1 ? roots[0].name : 'Explorer'}
         </span>
         <div className="flex items-center gap-0.5">
-          {/* New file/folder route to the focused root (used when its own header is hidden). */}
+          {/* Creation from the toolbar always targets the active workspace root. */}
           <IconBtn icon={FilePlus} title="New File" onClick={() => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFile?.()} />
           <IconBtn icon={FolderPlus} title="New Folder" onClick={() => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFolder?.()} />
           {onAddFolder && <IconBtn icon={AddRoot} title="Add Folder to Workspace" onClick={onAddFolder} />}
           <IconBtn icon={RefreshCw} title="Refresh All" onClick={() => Object.values(sectionActions.current).forEach((a) => a?.refresh?.())} />
         </div>
       </div>
+      {workspaceContext && <ContextMenu
+        x={workspaceContext.x}
+        y={workspaceContext.y}
+        items={[
+          { label: 'New File', icon: FilePlus, action: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFile?.() },
+          { label: 'New Folder', icon: FolderPlus, action: () => (activeRoot ? sectionActions.current[activeRoot] : undefined)?.newFolder?.() },
+        ]}
+        onClose={() => setWorkspaceContext(null)}
+      />}
 
       {/* Roots */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden select-none" onClick={(event) => {
-        if (event.target === event.currentTarget && activeRoot) sectionActions.current[activeRoot]?.resetDestination()
-      }}>
+      <div className="flex-1 overflow-y-auto overflow-x-hidden select-none">
         {roots.length === 0 && (
           <div className="px-3 py-4 text-[12px] text-text-muted">No folders open.</div>
         )}
