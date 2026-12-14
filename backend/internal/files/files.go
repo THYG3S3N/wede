@@ -364,6 +364,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				err = file.Close()
 			}
+		}
 	}
 
 	if err != nil {
