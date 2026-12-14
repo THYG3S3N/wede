@@ -48,6 +48,8 @@ type session struct {
 	buf    *ringBuffer              // scrollback buffer for replay on (re)connect
 	done   chan struct{}
 	closed bool
+	waitOnce sync.Once
+	waitDone chan struct{}
 }
 
 // addSub registers a websocket as a subscriber and returns its handle.
@@ -232,10 +234,12 @@ func (h *Handler) Close() {
 func (h *Handler) closeSessionLocked(id string, s *session) {
 	s.mu.Lock()
 	if s.closed {
+		done := s.waitDone
 		s.mu.Unlock()
 		if h.sessions[id] == s {
 			delete(h.sessions, id)
 		}
+		if done != nil { <-done }
 		return
 	}
 	s.closed = true
@@ -245,11 +249,13 @@ func (h *Handler) closeSessionLocked(id string, s *session) {
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
+		s.waitOnce.Do(func() { go func() { _ = s.cmd.Wait(); close(s.waitDone) }() })
 	}
 	s.mu.Unlock()
 	if h.sessions[id] == s {
 		delete(h.sessions, id)
 	}
+	if s.waitDone != nil { <-s.waitDone }
 }
 
 // CloseSession idempotently terminates and removes a single terminal session.
@@ -302,8 +308,12 @@ func (h *Handler) getOrCreateSession(id string) (*session, bool, error) {
 		subs: make(map[*subscriber]struct{}),
 		buf:  newRingBuffer(64 * 1024), // 64KB scrollback
 		done: make(chan struct{}),
+		waitDone: make(chan struct{}),
 	}
 	h.sessions[id] = s
+	go func() {
+		s.waitOnce.Do(func() { defer close(s.waitDone); _ = cmd.Wait() })
+	}()
 
 	// pty reader goroutine — reads from the pty and fans output out to every
 	// connected subscriber (shared terminal), buffering for late-joiner replay.

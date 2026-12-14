@@ -13,8 +13,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -254,6 +257,10 @@ func (r *Workspace) shutdown() {
 		r.lsp.Close()
 		r.lsp = nil
 	}
+	if r.dap != nil {
+		r.dap.Close()
+		r.dap = nil
+	}
 	if r.presence != nil {
 		r.presence.Close()
 		r.presence = nil
@@ -289,6 +296,14 @@ type Manager struct {
 	order          []string // preserves creation order for stable listing
 	frameAncestors string   // threaded into per-workspace terminal/lsp origin checks
 	allowedRoot    string   // base dir under which new workspaces may be created ("" = no restriction)
+	registryPath   string
+}
+
+type persistedWorkspace struct {
+	ID string `json:"id"`
+	Name string `json:"name"`
+	Root string `json:"root"`
+	Order int `json:"order"`
 }
 
 // NewManager returns an empty Manager. frameAncestors mirrors the frame_ancestors
@@ -296,7 +311,64 @@ type Manager struct {
 // origin checking. allowedRoot is the base directory under which new workspaces
 // may be created (see folder.ValidateRoot); an empty value disables that check.
 func NewManager(frameAncestors, allowedRoot string) *Manager {
-	return &Manager{workspaces: make(map[string]*Workspace), frameAncestors: frameAncestors, allowedRoot: allowedRoot}
+	home, _ := os.UserHomeDir()
+	return &Manager{workspaces: make(map[string]*Workspace), frameAncestors: frameAncestors, allowedRoot: allowedRoot, registryPath: filepath.Join(home, ".wede", "workspaces.json")}
+}
+
+// SetRegistryPath selects the durable registry location. Intended for isolated
+// manager instances; production uses ~/.wede/workspaces.json.
+func (m *Manager) SetRegistryPath(path string) { m.mu.Lock(); m.registryPath = path; m.mu.Unlock() }
+
+func (m *Manager) persistLocked(order []string, workspaces map[string]*Workspace) error {
+	entries := make([]persistedWorkspace, 0, len(order))
+	for i, id := range order {
+		if ws := workspaces[id]; ws != nil {
+			entries = append(entries, persistedWorkspace{ID: ws.ID, Name: ws.Name, Root: ws.Root(), Order: i})
+		}
+	}
+	data, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil { return err }
+	if err := os.MkdirAll(filepath.Dir(m.registryPath), 0700); err != nil { return err }
+	tmp, err := os.CreateTemp(filepath.Dir(m.registryPath), ".workspaces-*.tmp")
+	if err != nil { return err }
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil { tmp.Close(); return err }
+	if _, err := tmp.Write(data); err != nil { tmp.Close(); return err }
+	if err := tmp.Sync(); err != nil { tmp.Close(); return err }
+	if err := tmp.Close(); err != nil { return err }
+	return os.Rename(tmpName, m.registryPath)
+}
+
+// Restore loads valid durable workspaces in their persisted order. Invalid or
+// duplicate entries are skipped; the source file is kept intact on read/parse errors.
+func (m *Manager) Restore() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	data, err := os.ReadFile(m.registryPath)
+	if os.IsNotExist(err) { return nil }
+	if err != nil { return err }
+	var entries []persistedWorkspace
+	if err := json.Unmarshal(data, &entries); err != nil { return err }
+	// An empty restored registry must not erase the existing file; callers can
+	// still register the boot workspace and subsequent mutations will persist it.
+	for _, entry := range entries {
+		if entry.ID == "" || m.workspaces[entry.ID] != nil { continue }
+		root, err := folder.ValidateRoot(entry.Root, m.allowedRoot)
+		if err != nil { continue }
+		duplicate := false
+		for _, current := range m.workspaces { if current.Root() == root { duplicate = true; break } }
+		if duplicate { continue }
+		if entry.Name == "" { entry.Name = filepath.Base(root) }
+		m.workspaces[entry.ID] = &Workspace{ID: entry.ID, Name: entry.Name, ws: folder.New(root), frameAncestors: m.frameAncestors}
+	}
+	// Preserve order values while retaining any pre-existing registrations.
+	ordered := append([]persistedWorkspace(nil), entries...)
+	sort.SliceStable(ordered, func(i,j int) bool { return ordered[i].Order < ordered[j].Order })
+	seen := make(map[string]bool)
+	for _, entry := range ordered { if m.workspaces[entry.ID] != nil && !seen[entry.ID] { m.order = append(m.order, entry.ID); seen[entry.ID] = true } }
+	for id := range m.workspaces { if !seen[id] { m.order = append(m.order,id) } }
+	return nil
 }
 
 func newID() string {
@@ -313,8 +385,14 @@ func newID() string {
 func (m *Manager) register(r *Workspace) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.workspaces[r.ID] != nil { return }
+	workspaces := make(map[string]*Workspace, len(m.workspaces)+1)
+	for id, ws := range m.workspaces { workspaces[id] = ws }
+	workspaces[r.ID] = r
+	order := append(append([]string(nil), m.order...), r.ID)
+	if err := m.persistLocked(order, workspaces); err != nil { return }
 	m.workspaces[r.ID] = r
-	m.order = append(m.order, r.ID)
+	m.order = order
 }
 
 // Register adopts an existing folder.Manager as a workspace. Used to seed the
@@ -323,8 +401,25 @@ func (m *Manager) Register(name string, ws *folder.Manager) *Workspace {
 	if name == "" {
 		name = filepath.Base(ws.Current())
 	}
-	r := &Workspace{ID: newID(), Name: name, ws: ws, frameAncestors: m.frameAncestors}
-	m.register(r)
+	r := &Workspace{ID: "default", Name: name, ws: ws, frameAncestors: m.frameAncestors}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing := m.workspaces[r.ID]; existing != nil {
+		if existing.Root() == r.Root() { return existing }
+		copyMap := make(map[string]*Workspace, len(m.workspaces))
+		for id, current := range m.workspaces { copyMap[id] = current }
+		copyMap[r.ID] = r
+		if err := m.persistLocked(m.order, copyMap); err == nil { m.workspaces[r.ID] = r }
+		return r
+	}
+	for _, current := range m.workspaces { if current.Root() == r.Root() { return current } }
+	copyMap := make(map[string]*Workspace, len(m.workspaces)+1)
+	for id, current := range m.workspaces { copyMap[id] = current }
+	copyMap[r.ID] = r
+	order := append(append([]string(nil), m.order...), r.ID)
+	if err := m.persistLocked(order, copyMap); err != nil { return nil }
+	m.workspaces[r.ID] = r
+	m.order = order
 	return r
 }
 
@@ -344,7 +439,13 @@ func (m *Manager) Create(name, root string) (*Workspace, error) {
 		name = filepath.Base(abs)
 	}
 	r := &Workspace{ID: newID(), Name: name, ws: ws, frameAncestors: m.frameAncestors}
-	m.register(r)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, current := range m.workspaces { if current.Root() == abs { return nil, fmt.Errorf("workspace already registered") } }
+	copyMap := make(map[string]*Workspace, len(m.workspaces)+1); for id, current := range m.workspaces { copyMap[id] = current }; copyMap[r.ID] = r
+	order := append(append([]string(nil), m.order...), r.ID)
+	if err := m.persistLocked(order, copyMap); err != nil { return nil, err }
+	m.workspaces[r.ID] = r; m.order = order
 	return r, nil
 }
 
@@ -378,13 +479,17 @@ func (m *Manager) Close(id string) bool {
 		m.mu.Unlock()
 		return false
 	}
-	delete(m.workspaces, id)
+	workspaces := make(map[string]*Workspace, len(m.workspaces)-1)
+	for wid, ws := range m.workspaces { if wid != id { workspaces[wid] = ws } }
+	order := make([]string, 0, len(m.order)-1)
 	for i, oid := range m.order {
 		if oid == id {
-			m.order = append(m.order[:i], m.order[i+1:]...)
-			break
+			order = append(order, m.order[:i]...); order = append(order, m.order[i+1:]...); break
 		}
 	}
+	if len(order) == 0 && len(workspaces) > 0 { order = append(order, m.order...) }
+	if err := m.persistLocked(order, workspaces); err != nil { m.mu.Unlock(); return false }
+	delete(m.workspaces, id); m.order = order
 	m.mu.Unlock()
 
 	// Tear down outside the manager lock so subsystem shutdown can't block other

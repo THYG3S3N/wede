@@ -131,13 +131,20 @@ type serverProc struct {
 	stdout *bufio.Reader
 	mu     sync.Mutex // guards concurrent writes to stdin
 	done   chan struct{}
+	waitDone chan struct{}
+	connMu sync.Mutex
+	conns map[*websocket.Conn]struct{}
 }
 
 // kill tears down the process and signals the done channel.
 func (p *serverProc) kill() {
+	p.connMu.Lock()
+	for conn := range p.conns { _ = conn.Close() }
+	p.connMu.Unlock()
 	if p.cmd.Process != nil {
-		p.cmd.Process.Kill() //nolint:errcheck
+		_ = p.cmd.Process.Kill()
 	}
+	<-p.waitDone
 }
 
 // Handler manages LSP server processes and WebSocket proxy connections.
@@ -276,6 +283,7 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("[lsp] ws connected: lang=%s workspace=%s", lang, workspaceDir)
+	proc.connMu.Lock(); proc.conns[conn] = struct{}{}; proc.connMu.Unlock()
 
 	// Forward server stdout → WebSocket in a goroutine.
 	connClosed := make(chan struct{})
@@ -289,6 +297,7 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Forward WebSocket messages → server stdin (this goroutine).
 	proxyWSToServer(conn, proc, connClosed)
+	proc.connMu.Lock(); delete(proc.conns, conn); proc.connMu.Unlock()
 	proc.kill()
 	conn.Close()
 	log.Printf("[lsp] ws disconnected: lang=%s", lang)
@@ -323,13 +332,16 @@ func (h *Handler) getOrStartServer(key serverKey, binPath string, args []string,
 		stdin:  stdin,
 		stdout: bufio.NewReader(stdoutPipe),
 		done:   make(chan struct{}),
+		waitDone: make(chan struct{}),
+		conns: make(map[*websocket.Conn]struct{}),
 	}
 	h.servers[p] = struct{}{}
 
 	// Reap the process when it exits.
 	go func() {
-		cmd.Wait() //nolint:errcheck
+		_ = cmd.Wait()
 		close(p.done)
+		close(p.waitDone)
 		h.mu.Lock()
 		delete(h.servers, p)
 		h.mu.Unlock()

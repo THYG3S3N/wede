@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/websocket"
 
@@ -106,17 +107,32 @@ func mergeAdapterFile(out map[string]adapter, path string) {
 type Handler struct {
 	ws       WorkspaceProvider
 	upgrader websocket.Upgrader
+	mu sync.Mutex
+	sessions map[*dapSession]struct{}
 }
+
+type dapSession struct { cmd *exec.Cmd; conn *websocket.Conn; done chan struct{} }
 
 // New builds a DAP handler. allowedOrigins mirrors the lsp/terminal origin check.
 func New(ws WorkspaceProvider, allowedOrigins string) *Handler {
 	allowed := parseOrigins(allowedOrigins)
 	return &Handler{
 		ws: ws,
+		sessions: make(map[*dapSession]struct{}),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return checkOrigin(r, allowed) },
 		},
 	}
+}
+
+// Close disconnects all debug clients, terminates their owned adapters, and
+// waits for each handler to reap its child process.
+func (h *Handler) Close() {
+	h.mu.Lock()
+	sessions := make([]*dapSession, 0, len(h.sessions))
+	for s := range h.sessions { sessions = append(sessions, s); _ = s.conn.Close(); if s.cmd.Process != nil { _ = s.cmd.Process.Kill() } }
+	h.mu.Unlock()
+	for _, s := range sessions { <-s.done }
 }
 
 // HandleAvailable reports which debug adapters are installed plus the ext→language
@@ -198,6 +214,8 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 		sendOutput(conn, fmt.Sprintf("wede: failed to start debug adapter: %v", err))
 		return
 	}
+	session := &dapSession{cmd: cmd, conn: conn, done: make(chan struct{})}
+	h.mu.Lock(); h.sessions[session] = struct{}{}; h.mu.Unlock()
 	log.Printf("[dap] session started: lang=%s adapter=%s root=%s", lang, a.bin, root)
 	stdout := bufio.NewReader(stdoutPipe)
 
@@ -239,9 +257,11 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 cleanup:
 	stdin.Close()
 	if cmd.Process != nil {
-		cmd.Process.Kill() //nolint:errcheck
+		_ = cmd.Process.Kill()
 	}
-	cmd.Wait() //nolint:errcheck
+	_ = cmd.Wait()
+	h.mu.Lock(); delete(h.sessions, session); h.mu.Unlock()
+	close(session.done)
 	log.Printf("[dap] session ended: lang=%s", lang)
 }
 

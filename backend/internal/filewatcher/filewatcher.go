@@ -35,6 +35,8 @@ type Handler struct {
 	subs    map[chan struct{}]struct{} // broadcast channels
 	watcher *fsnotify.Watcher
 	wsDir   string // currently watched directory
+	closed bool
+	closeDone chan struct{}
 }
 
 // New creates a Handler that begins watching the workspace immediately (if
@@ -43,6 +45,7 @@ func New(ws WorkspaceProvider) *Handler {
 	h := &Handler{
 		ws:   ws,
 		subs: make(map[chan struct{}]struct{}),
+		closeDone: make(chan struct{}),
 	}
 
 	// Start watching the current workspace.
@@ -63,18 +66,22 @@ func New(ws WorkspaceProvider) *Handler {
 // subscribers simply stop receiving change events.
 func (h *Handler) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	if h.closed { done := h.closeDone; h.mu.Unlock(); <-done; return }
+	h.closed = true
 	if h.watcher != nil {
 		h.watcher.Close()
 		h.watcher = nil
 	}
 	h.wsDir = ""
+	h.mu.Unlock()
+	close(h.closeDone)
 }
 
 // startWatching replaces the current fsnotify watcher with one rooted at dir.
 func (h *Handler) startWatching(dir string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed { return }
 
 	if h.watcher != nil {
 		h.watcher.Close() // closes the goroutine started below

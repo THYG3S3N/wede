@@ -94,6 +94,7 @@ func main() {
 	// as the default workspace so the solo-user case works with zero setup; additional
 	// projects can be opened as further workspaces via /api/workspaces.
 	wsMgr := workspace.NewManager(cfg.FrameAncestors, cfg.WorkspaceRoot)
+	if err := wsMgr.Restore(); err != nil { log.Printf("workspace registry: %v", err) }
 	// The default workspace must exist so scoped /api/workspaces/{id}/... routes
 	// (and the frontend's auto-selected "default") resolve.
 	wsMgr.Register("default", rootFolder)
