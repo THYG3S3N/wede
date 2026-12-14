@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -29,6 +30,10 @@ const (
 type Handler struct {
 	hub      *presence.Hub
 	upgrader websocket.Upgrader
+	mu sync.Mutex
+	conns map[*websocket.Conn]struct{}
+	closed bool
+	wg sync.WaitGroup
 }
 
 // New builds a collab handler bound to a room's presence hub. frameAncestors
@@ -37,10 +42,20 @@ func New(frameAncestors string, hub *presence.Hub) *Handler {
 	allowed := parseOrigins(frameAncestors)
 	return &Handler{
 		hub: hub,
+		conns: make(map[*websocket.Conn]struct{}),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return checkOrigin(r, allowed) },
 		},
 	}
+}
+
+// Close disconnects every collaboration socket owned by this workspace.
+func (h *Handler) Close() {
+	h.mu.Lock()
+	h.closed = true
+	for conn := range h.conns { _ = conn.Close() }
+	h.mu.Unlock()
+	h.wg.Wait()
 }
 
 // HandleWS serves GET /api/rooms/{id}/collab. Auth is validated by the protected
@@ -64,6 +79,12 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 		log.Println("[collab] websocket upgrade error:", err)
 		return
 	}
+	h.mu.Lock()
+	if h.closed { h.mu.Unlock(); _ = conn.Close(); return }
+	h.conns[conn] = struct{}{}
+	h.wg.Add(1)
+	h.mu.Unlock()
+	defer func() { h.mu.Lock(); delete(h.conns, conn); h.mu.Unlock(); h.wg.Done() }()
 
 	// Identity comes from the authenticated session (attached by auth.Middleware),
 	// not a client-supplied query param, so presence can't be spoofed.
@@ -75,7 +96,8 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stop := make(chan struct{})
-	go writePump(conn, out, stop)
+	writeDone := make(chan struct{})
+	go func() { defer close(writeDone); writePump(conn, out, stop) }()
 
 	// Read loop: parse cursor updates until the socket closes.
 	conn.SetReadLimit(readLimit)
@@ -96,6 +118,7 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	close(stop)     // stop the write pump promptly
+	<-writeDone
 	h.hub.Leave(id) // remove from roster (closes out)
 	conn.Close()
 }

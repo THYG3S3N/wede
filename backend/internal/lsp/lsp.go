@@ -33,6 +33,7 @@ import (
 	"sync"
 
 	"github.com/gorilla/websocket"
+	"wede/backend/internal/procutil"
 )
 
 // WorkspaceProvider is the subset of workspace.Manager used by this package.
@@ -134,17 +135,27 @@ type serverProc struct {
 	waitDone chan struct{}
 	connMu sync.Mutex
 	conns map[*websocket.Conn]struct{}
+	closed bool
+	killOnce sync.Once
 }
 
 // kill tears down the process and signals the done channel.
 func (p *serverProc) kill() {
-	p.connMu.Lock()
-	for conn := range p.conns { _ = conn.Close() }
-	p.connMu.Unlock()
-	if p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-	}
-	<-p.waitDone
+	p.killOnce.Do(func() {
+		p.connMu.Lock()
+		p.closed = true
+		for conn := range p.conns { _ = conn.Close() }
+		p.connMu.Unlock()
+		if err := procutil.KillSession(p.cmd); err != nil { log.Printf("[lsp] process cleanup: %v", err) }
+		<-p.waitDone
+	})
+}
+
+func (p *serverProc) addConn(conn *websocket.Conn) bool {
+	p.connMu.Lock(); defer p.connMu.Unlock()
+	if p.closed { _ = conn.Close(); return false }
+	p.conns[conn] = struct{}{}
+	return true
 }
 
 // Handler manages LSP server processes and WebSocket proxy connections.
@@ -152,6 +163,8 @@ type Handler struct {
 	ws       WorkspaceProvider
 	mu       sync.Mutex
 	servers  map[*serverProc]struct{}
+	closed bool
+	wg sync.WaitGroup
 	upgrader websocket.Upgrader
 }
 
@@ -197,11 +210,15 @@ func AvailableServers() map[string]string {
 // the owning room is closed.
 func (h *Handler) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.closed = true
+	servers := make([]*serverProc, 0, len(h.servers))
 	for p := range h.servers {
-		p.kill()
+		servers = append(servers, p)
 		delete(h.servers, p)
 	}
+	h.mu.Unlock()
+	for _, p := range servers { p.kill() }
+	h.wg.Wait()
 }
 
 // HandleAvailable returns a JSON object listing installed language servers.
@@ -283,7 +300,12 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("[lsp] ws connected: lang=%s workspace=%s", lang, workspaceDir)
-	proc.connMu.Lock(); proc.conns[conn] = struct{}{}; proc.connMu.Unlock()
+	h.mu.Lock()
+	if h.closed { h.mu.Unlock(); _ = conn.Close(); return }
+	h.wg.Add(1)
+	h.mu.Unlock()
+	defer h.wg.Done()
+	if !proc.addConn(conn) { return }
 
 	// Forward server stdout → WebSocket in a goroutine.
 	connClosed := make(chan struct{})
@@ -300,6 +322,7 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	proc.connMu.Lock(); delete(proc.conns, conn); proc.connMu.Unlock()
 	proc.kill()
 	conn.Close()
+	<-connClosed
 	log.Printf("[lsp] ws disconnected: lang=%s", lang)
 }
 
@@ -307,9 +330,11 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) getOrStartServer(key serverKey, binPath string, args []string, workspaceDir string) (*serverProc, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed { return nil, fmt.Errorf("LSP handler is closed") }
 
 	cmdArgs := append([]string{}, args...)
 	cmd := exec.Command(binPath, cmdArgs...)
+	procutil.Configure(cmd)
 	if workspaceDir != "" {
 		cmd.Dir = workspaceDir
 	}

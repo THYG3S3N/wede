@@ -97,7 +97,9 @@ func main() {
 	if err := wsMgr.Restore(); err != nil { log.Printf("workspace registry: %v", err) }
 	// The default workspace must exist so scoped /api/workspaces/{id}/... routes
 	// (and the frontend's auto-selected "default") resolve.
-	wsMgr.Register("default", rootFolder)
+	if _, err := wsMgr.RegisterWithError("default", rootFolder); err != nil {
+		log.Fatalf("register default workspace: %v", err)
+	}
 
 	authHandler := auth.New(cfg.Password)
 	// Optional sovereign public tunnel (owner-only): the Ephor agent dials

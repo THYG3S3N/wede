@@ -37,6 +37,8 @@ type Handler struct {
 	wsDir   string // currently watched directory
 	closed bool
 	closeDone chan struct{}
+	shutdown chan struct{}
+	wg sync.WaitGroup
 }
 
 // New creates a Handler that begins watching the workspace immediately (if
@@ -46,6 +48,7 @@ func New(ws WorkspaceProvider) *Handler {
 		ws:   ws,
 		subs: make(map[chan struct{}]struct{}),
 		closeDone: make(chan struct{}),
+		shutdown: make(chan struct{}),
 	}
 
 	// Start watching the current workspace.
@@ -68,12 +71,14 @@ func (h *Handler) Close() {
 	h.mu.Lock()
 	if h.closed { done := h.closeDone; h.mu.Unlock(); <-done; return }
 	h.closed = true
+	close(h.shutdown)
 	if h.watcher != nil {
 		h.watcher.Close()
 		h.watcher = nil
 	}
 	h.wsDir = ""
 	h.mu.Unlock()
+	h.wg.Wait()
 	close(h.closeDone)
 }
 
@@ -108,12 +113,14 @@ func (h *Handler) startWatching(dir string) {
 	h.watcher = w
 	h.wsDir = dir
 
+	h.wg.Add(1)
 	go h.debounce(w)
 }
 
 // debounce collects fsnotify events for 250 ms then broadcasts a single
 // change notification to all subscribers.
 func (h *Handler) debounce(w *fsnotify.Watcher) {
+	defer h.wg.Done()
 	const quiet = 250 * time.Millisecond
 	timer := time.NewTimer(24 * time.Hour) // starts dormant
 	timer.Stop()
@@ -163,7 +170,9 @@ func (h *Handler) broadcast() {
 func (h *Handler) subscribe() chan struct{} {
 	ch := make(chan struct{}, 4)
 	h.mu.Lock()
+	if h.closed { h.mu.Unlock(); return nil }
 	h.subs[ch] = struct{}{}
+	h.wg.Add(1)
 	h.mu.Unlock()
 	return ch
 }
@@ -173,6 +182,7 @@ func (h *Handler) unsubscribe(ch chan struct{}) {
 	h.mu.Lock()
 	delete(h.subs, ch)
 	h.mu.Unlock()
+	h.wg.Done()
 }
 
 // HandleSSE serves the Server-Sent Events endpoint.
@@ -188,6 +198,7 @@ func (h *Handler) HandleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no") // disable nginx buffering
 
 	ch := h.subscribe()
+	if ch == nil { return }
 	defer h.unsubscribe(ch)
 
 	// Helper: write an SSE event.
@@ -208,6 +219,8 @@ func (h *Handler) HandleSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-h.shutdown:
 			return
 		case <-ch:
 			send(map[string]string{"type": "change"})

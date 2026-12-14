@@ -14,6 +14,7 @@ package chat
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -30,6 +31,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"wede/backend/internal/auth"
+	"wede/backend/internal/procutil"
 )
 
 const (
@@ -87,6 +89,10 @@ type Hub struct {
 	closed   bool
 	stop     chan struct{}
 	upgrader websocket.Upgrader // per-hub so CheckOrigin honours the embed allowlist
+	conns map[*websocket.Conn]struct{}
+	wg sync.WaitGroup
+	ctx context.Context
+	cancel context.CancelFunc
 }
 
 // NewHub creates a Hub for the given channel ("public" or "private") rooted at
@@ -106,8 +112,12 @@ func NewHub(root, channel, frameAncestors string) *Hub {
 		ensurePrivateGitignore(root)
 	}
 	allowed := parseOrigins(frameAncestors)
+	ctx, cancel := context.WithCancel(context.Background())
 	h := &Hub{
 		peers:   make(map[string]*peer),
+		conns: make(map[*websocket.Conn]struct{}),
+		ctx: ctx,
+		cancel: cancel,
 		root:    root,
 		relPath: relPath,
 		gitOn:   gitOn,
@@ -118,6 +128,7 @@ func NewHub(root, channel, frameAncestors string) *Hub {
 	}
 	h.loadHistory()
 	if gitOn {
+		h.wg.Add(1)
 		go h.gitPoller()
 	}
 	return h
@@ -276,21 +287,17 @@ func (h *Hub) post(user, color, text, kind string) {
 		h.history = append(h.history, msg)
 	}
 	data, _ := json.Marshal(outEnvelope{Type: "msg", Message: &msg})
-	peers := make([]*peer, 0, len(h.peers))
 	for _, p := range h.peers {
-		peers = append(peers, p)
+		select {
+		case p.out <- data:
+		default: // drop for a slow consumer rather than block the hub
+		}
 	}
 	h.mu.Unlock()
 
 	// Disk and channel operations happen outside the lock.
 	if persist {
 		h.appendToDisk(msg)
-	}
-	for _, p := range peers {
-		select {
-		case p.out <- data:
-		default: // drop for a slow consumer rather than block the hub
-		}
 	}
 }
 
@@ -356,7 +363,7 @@ func (h *Hub) Join(username, color string) (string, <-chan []byte) {
 	// timeline by commit time — rather than persisting it into chat.md. root/gitOn
 	// are immutable after construction, so reading them outside the lock is safe.
 	if h.gitOn {
-		if commits := recentCommits(h.root, gitHistoryLimit); len(commits) > 0 {
+		if commits := recentCommitsContext(h.ctx, h.root, gitHistoryLimit); len(commits) > 0 {
 			hist = append(hist, commits...)
 			sort.SliceStable(hist, func(i, j int) bool { return hist[i].Time.Before(hist[j].Time) })
 		}
@@ -365,10 +372,16 @@ func (h *Hub) Join(username, color string) (string, <-chan []byte) {
 	// Send the full history as a single frame (best-effort; buffer is peerBuf).
 	if len(hist) > 0 {
 		if data, err := json.Marshal(outEnvelope{Type: "history", Messages: hist}); err == nil {
+			h.mu.Lock()
+			if h.closed || h.peers[id] != p {
+				h.mu.Unlock()
+				return "", p.out
+			}
 			select {
 			case p.out <- data:
 			default:
 			}
+			h.mu.Unlock()
 		}
 	}
 	return id, p.out
@@ -393,12 +406,16 @@ func (h *Hub) Close() {
 		return
 	}
 	h.closed = true
+	h.cancel()
+	close(h.stop)
 	for id, p := range h.peers {
 		close(p.out)
 		delete(h.peers, id)
 	}
+	for conn := range h.conns { _ = conn.Close() }
+	h.conns = make(map[*websocket.Conn]struct{})
 	h.mu.Unlock()
-	close(h.stop)
+	h.wg.Wait()
 }
 
 // ── git activity poller ────────────────────────────────────────────────────────
@@ -407,6 +424,7 @@ func (h *Hub) Close() {
 // It posts events only when something actually changes (dedup via shouldPostCommit /
 // shouldPostDirty) so it never spams the channel.
 func (h *Hub) gitPoller() {
+	defer h.wg.Done()
 	ticker := time.NewTicker(gitPollInterval)
 	defer ticker.Stop()
 	var lastHEAD string
@@ -425,13 +443,13 @@ func (h *Hub) gitPoller() {
 // pollGit checks the current git HEAD and dirty-file count, posting events when
 // they change. lastHEAD and lastCount carry state between calls.
 func (h *Hub) pollGit(lastHEAD *string, lastCount *int) {
-	headOut, err := gitCmd(h.root, "rev-parse", "HEAD")
+	headOut, err := gitCmdContext(h.ctx, h.root, "rev-parse", "HEAD")
 	if err != nil {
 		return // not a git repo or no commits yet
 	}
 	head := strings.TrimSpace(headOut)
 
-	statusOut, _ := gitCmd(h.root, "status", "--porcelain")
+	statusOut, _ := gitCmdContext(h.ctx, h.root, "status", "--porcelain")
 	count := 0
 	for _, line := range strings.Split(strings.TrimSpace(statusOut), "\n") {
 		if strings.TrimSpace(line) != "" {
@@ -440,9 +458,9 @@ func (h *Hub) pollGit(lastHEAD *string, lastCount *int) {
 	}
 
 	if shouldPostCommit(*lastHEAD, head) {
-		short, _ := gitCmd(h.root, "rev-parse", "--short", "HEAD")
+		short, _ := gitCmdContext(h.ctx, h.root, "rev-parse", "--short", "HEAD")
 		short = strings.TrimSpace(short)
-		subject, _ := gitCmd(h.root, "log", "-1", "--pretty=%s")
+		subject, _ := gitCmdContext(h.ctx, h.root, "log", "-1", "--pretty=%s")
 		subject = strings.TrimSpace(subject)
 		h.PostGit(fmt.Sprintf("📦 committed %s: %s", short, subject))
 	}
@@ -475,7 +493,11 @@ func shouldPostDirty(prev, next int) bool {
 // stored in chat.md. Returns nil when root is not a git repo / has no commits.
 // Each field is separated by US (0x1f) to survive subjects containing spaces.
 func recentCommits(root string, n int) []Message {
-	out, err := gitCmd(root, "log", fmt.Sprintf("-%d", n), "--pretty=format:%h\x1f%cI\x1f%s")
+	return recentCommitsContext(context.Background(), root, n)
+}
+
+func recentCommitsContext(ctx context.Context, root string, n int) []Message {
+	out, err := gitCmdContext(ctx, root, "log", fmt.Sprintf("-%d", n), "--pretty=format:%h\x1f%cI\x1f%s")
 	if err != nil {
 		return nil
 	}
@@ -505,8 +527,15 @@ func recentCommits(root string, n int) []Message {
 
 // gitCmd runs a git sub-command under root and returns combined stdout.
 func gitCmd(root string, args ...string) (string, error) {
+	return gitCmdContext(context.Background(), root, args...)
+}
+
+func gitCmdContext(ctx context.Context, root string, args ...string) (string, error) {
 	fullArgs := append([]string{"-C", root}, args...)
-	out, err := exec.Command("git", fullArgs...).Output()
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	procutil.Configure(cmd)
+	cmd.Cancel = func() error { return procutil.KillSession(cmd) }
+	out, err := cmd.Output()
 	return string(out), err
 }
 
@@ -580,6 +609,12 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		log.Println("[chat] websocket upgrade error:", err)
 		return
 	}
+	h.mu.Lock()
+	if h.closed { h.mu.Unlock(); _ = conn.Close(); return }
+	h.conns[conn] = struct{}{}
+	h.wg.Add(1)
+	h.mu.Unlock()
+	defer func() { h.mu.Lock(); delete(h.conns, conn); h.mu.Unlock(); h.wg.Done() }()
 
 	// Identity is taken from the authenticated session (attached by auth.Middleware),
 	// never from a client-supplied query param, so a peer can't post as someone else.
@@ -600,7 +635,8 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stop := make(chan struct{})
-	go chatWritePump(conn, out, stop)
+	writeDone := make(chan struct{})
+	go func() { defer close(writeDone); chatWritePump(conn, out, stop) }()
 
 	conn.SetReadLimit(readLimit)
 	for {
@@ -618,6 +654,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	close(stop)
+	<-writeDone
 	h.Leave(id)
 	conn.Close()
 }

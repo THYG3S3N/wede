@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
+	"wede/backend/internal/procutil"
 )
 
 type WorkspaceProvider interface {
@@ -53,12 +55,13 @@ type session struct {
 }
 
 // addSub registers a websocket as a subscriber and returns its handle.
-func (s *session) addSub(conn *websocket.Conn) *subscriber {
+func (s *session) addSub(conn *websocket.Conn) (*subscriber, bool) {
 	sub := &subscriber{conn: conn}
 	s.mu.Lock()
+	if s.closed { s.mu.Unlock(); return nil, false }
 	s.subs[sub] = struct{}{}
 	s.mu.Unlock()
-	return sub
+	return sub, true
 }
 
 // removeSub detaches a subscriber (does not kill the pty — the session persists).
@@ -192,6 +195,7 @@ type Handler struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 	upgrader websocket.Upgrader
+	closed bool
 }
 
 // New creates a terminal handler.  allowedOrigins is the space-separated list
@@ -225,6 +229,7 @@ func New(ws WorkspaceProvider, allowedOrigins string) *Handler {
 func (h *Handler) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.closed = true
 	for id, s := range h.sessions {
 		h.closeSessionLocked(id, s)
 	}
@@ -235,20 +240,20 @@ func (h *Handler) closeSessionLocked(id string, s *session) {
 	s.mu.Lock()
 	if s.closed {
 		done := s.waitDone
+		readerDone := s.done
 		s.mu.Unlock()
 		if h.sessions[id] == s {
 			delete(h.sessions, id)
 		}
 		if done != nil { <-done }
+		if readerDone != nil { <-readerDone }
 		return
 	}
 	s.closed = true
 	s.closeConns()
-	if s.ptmx != nil {
-		s.ptmx.Close()
-	}
 	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+		if err := procutil.KillSession(s.cmd); err != nil { log.Printf("[terminal] process cleanup: %v", err) }
+		if s.ptmx != nil { _ = s.ptmx.Close() }
 		s.waitOnce.Do(func() { go func() { _ = s.cmd.Wait(); close(s.waitDone) }() })
 	}
 	s.mu.Unlock()
@@ -256,6 +261,7 @@ func (h *Handler) closeSessionLocked(id string, s *session) {
 		delete(h.sessions, id)
 	}
 	if s.waitDone != nil { <-s.waitDone }
+	<-s.done
 }
 
 // CloseSession idempotently terminates and removes a single terminal session.
@@ -270,10 +276,14 @@ func (h *Handler) CloseSession(id string) {
 func (h *Handler) getOrCreateSession(id string) (*session, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed { return nil, false, fmt.Errorf("terminal handler is closed") }
 
-	if s, ok := h.sessions[id]; ok && !s.closed {
+	if s, ok := h.sessions[id]; ok {
+		s.mu.Lock(); closed := s.closed; s.mu.Unlock()
+		if !closed {
 		log.Printf("[terminal] reattaching to existing session %q (buf=%d bytes)", id, len(s.buf.data))
 		return s, true, nil
+		}
 	}
 	log.Printf("[terminal] creating new session %q (existing sessions: %d)", id, len(h.sessions))
 
@@ -404,7 +414,8 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	// Attach this connection as a subscriber (shared terminal — existing viewers
 	// stay connected). _ = reconnected: replay is now unconditional below.
 	_ = reconnected
-	sub := s.addSub(conn)
+	sub, ok := s.addSub(conn)
+	if !ok { _ = conn.Close(); return }
 
 	// Replay scrollback so a (re)joining viewer immediately sees the current
 	// screen state. Harmless for a brand-new session (empty buffer).

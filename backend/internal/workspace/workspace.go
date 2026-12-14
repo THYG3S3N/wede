@@ -12,9 +12,11 @@ package workspace
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -46,6 +48,7 @@ import (
 type Workspace struct {
 	ID   string
 	Name string
+	order int
 
 	ws *folder.Manager
 
@@ -68,6 +71,7 @@ type Workspace struct {
 	docs        *collabdoc.DocStore
 	docServer   *ywebsocket.Server         // ygo sync+awareness WS server (one doc per file)
 	docPersist  *collabdoc.DiskPersistence // seeds from + writes back to disk
+	closing bool
 }
 
 // Workspace returns the workspace's folder.Manager, satisfying the WorkspaceProvider
@@ -114,6 +118,7 @@ func (r *Workspace) Watcher() *filewatcher.Handler {
 	defer r.mu.Unlock()
 	if r.watcher == nil {
 		r.watcher = filewatcher.New(r.ws)
+		if r.closing { r.watcher.Close() }
 	}
 	return r.watcher
 }
@@ -125,6 +130,7 @@ func (r *Workspace) Terminal() *terminal.Handler {
 	defer r.mu.Unlock()
 	if r.terminal == nil {
 		r.terminal = terminal.New(r.ws, r.frameAncestors)
+		if r.closing { r.terminal.Close() }
 	}
 	return r.terminal
 }
@@ -136,6 +142,7 @@ func (r *Workspace) LSP() *lsp.Handler {
 	defer r.mu.Unlock()
 	if r.lsp == nil {
 		r.lsp = lsp.New(r.ws, r.frameAncestors)
+		if r.closing { r.lsp.Close() }
 	}
 	return r.lsp
 }
@@ -146,6 +153,7 @@ func (r *Workspace) DAP() *dap.Handler {
 	defer r.mu.Unlock()
 	if r.dap == nil {
 		r.dap = dap.New(r.ws, r.frameAncestors)
+		if r.closing { r.dap.Close() }
 	}
 	return r.dap
 }
@@ -157,6 +165,7 @@ func (r *Workspace) Presence() *presence.Hub {
 	defer r.mu.Unlock()
 	if r.presence == nil {
 		r.presence = presence.NewHub()
+		if r.closing { r.presence.Close() }
 	}
 	return r.presence
 }
@@ -169,6 +178,7 @@ func (r *Workspace) Collab() *collab.Handler {
 	defer r.mu.Unlock()
 	if r.collab == nil {
 		r.collab = collab.New(r.frameAncestors, hub)
+		if r.closing { r.collab.Close() }
 	}
 	return r.collab
 }
@@ -189,11 +199,13 @@ func (r *Workspace) Chat(channel string) *chat.Hub {
 	if channel == chat.ChannelPrivate {
 		if r.chatPrivate == nil {
 			r.chatPrivate = chat.NewHub(hostRoot, chat.ChannelPrivate, r.frameAncestors)
+			if r.closing { r.chatPrivate.Close() }
 		}
 		return r.chatPrivate
 	}
 	if r.chatPublic == nil {
 		r.chatPublic = chat.NewHub(hostRoot, chat.ChannelPublic, r.frameAncestors)
+		if r.closing { r.chatPublic.Close() }
 	}
 	return r.chatPublic
 }
@@ -217,6 +229,7 @@ func (r *Workspace) Docs() *collabdoc.DocStore {
 	defer r.mu.Unlock()
 	if r.docs == nil {
 		r.docs = collabdoc.NewDocStore()
+		if r.closing { r.docs.CloseAll() }
 	}
 	return r.docs
 }
@@ -237,6 +250,10 @@ func (r *Workspace) DocServer() *ywebsocket.Server {
 		}
 		r.docServer = srv
 		r.docPersist = persist
+		if r.closing {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = srv.Shutdown(ctx); cancel(); persist.Stop()
+		}
 	}
 	return r.docServer
 }
@@ -245,6 +262,7 @@ func (r *Workspace) DocServer() *ywebsocket.Server {
 func (r *Workspace) shutdown() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closing = true
 	if r.watcher != nil {
 		r.watcher.Close()
 		r.watcher = nil
@@ -257,6 +275,7 @@ func (r *Workspace) shutdown() {
 		r.lsp.Close()
 		r.lsp = nil
 	}
+	if r.collab != nil { r.collab.Close(); r.collab = nil }
 	if r.dap != nil {
 		r.dap.Close()
 		r.dap = nil
@@ -297,6 +316,9 @@ type Manager struct {
 	frameAncestors string   // threaded into per-workspace terminal/lsp origin checks
 	allowedRoot    string   // base dir under which new workspaces may be created ("" = no restriction)
 	registryPath   string
+	registryErr error
+	unavailable []persistedWorkspace
+	nextOrder int
 }
 
 type persistedWorkspace struct {
@@ -305,6 +327,8 @@ type persistedWorkspace struct {
 	Root string `json:"root"`
 	Order int `json:"order"`
 }
+
+var ErrWorkspaceNotFound = errors.New("workspace not found")
 
 // NewManager returns an empty Manager. frameAncestors mirrors the frame_ancestors
 // config and is passed to each workspace's terminal/lsp handlers for WebSocket
@@ -320,12 +344,16 @@ func NewManager(frameAncestors, allowedRoot string) *Manager {
 func (m *Manager) SetRegistryPath(path string) { m.mu.Lock(); m.registryPath = path; m.mu.Unlock() }
 
 func (m *Manager) persistLocked(order []string, workspaces map[string]*Workspace) error {
-	entries := make([]persistedWorkspace, 0, len(order))
-	for i, id := range order {
-		if ws := workspaces[id]; ws != nil {
-			entries = append(entries, persistedWorkspace{ID: ws.ID, Name: ws.Name, Root: ws.Root(), Order: i})
+	if m.registryErr != nil { return fmt.Errorf("workspace registry unavailable: %w", m.registryErr) }
+	entries := make([]persistedWorkspace, 0, len(order)+len(m.unavailable))
+	for _, id := range order {
+		if ws := workspaces[id]; ws != nil && ws.Root() != "" {
+			entries = append(entries, persistedWorkspace{ID: ws.ID, Name: ws.Name, Root: ws.Root(), Order: ws.order})
 		}
 	}
+	entries = append(entries, m.unavailable...)
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Order < entries[j].Order })
+	for i := range entries { entries[i].Order = i }
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil { return err }
 	if err := os.MkdirAll(filepath.Dir(m.registryPath), 0700); err != nil { return err }
@@ -347,20 +375,21 @@ func (m *Manager) Restore() error {
 	defer m.mu.Unlock()
 	data, err := os.ReadFile(m.registryPath)
 	if os.IsNotExist(err) { return nil }
-	if err != nil { return err }
+	if err != nil { m.registryErr = err; return err }
 	var entries []persistedWorkspace
-	if err := json.Unmarshal(data, &entries); err != nil { return err }
+	if err := json.Unmarshal(data, &entries); err != nil { m.registryErr = err; return err }
 	// An empty restored registry must not erase the existing file; callers can
 	// still register the boot workspace and subsequent mutations will persist it.
 	for _, entry := range entries {
+		if entry.Order >= m.nextOrder { m.nextOrder = entry.Order + 1 }
 		if entry.ID == "" || m.workspaces[entry.ID] != nil { continue }
 		root, err := folder.ValidateRoot(entry.Root, m.allowedRoot)
-		if err != nil { continue }
+		if err != nil { m.unavailable = append(m.unavailable, entry); continue }
 		duplicate := false
 		for _, current := range m.workspaces { if current.Root() == root { duplicate = true; break } }
-		if duplicate { continue }
+		if duplicate { m.unavailable = append(m.unavailable, entry); continue }
 		if entry.Name == "" { entry.Name = filepath.Base(root) }
-		m.workspaces[entry.ID] = &Workspace{ID: entry.ID, Name: entry.Name, ws: folder.New(root), frameAncestors: m.frameAncestors}
+		m.workspaces[entry.ID] = &Workspace{ID: entry.ID, Name: entry.Name, order: entry.Order, ws: folder.New(root), frameAncestors: m.frameAncestors}
 	}
 	// Preserve order values while retaining any pre-existing registrations.
 	ordered := append([]persistedWorkspace(nil), entries...)
@@ -382,45 +411,80 @@ func newID() string {
 }
 
 // register inserts r under the manager's lock.
-func (m *Manager) register(r *Workspace) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.workspaces[r.ID] != nil { return }
-	workspaces := make(map[string]*Workspace, len(m.workspaces)+1)
-	for id, ws := range m.workspaces { workspaces[id] = ws }
-	workspaces[r.ID] = r
-	order := append(append([]string(nil), m.order...), r.ID)
-	if err := m.persistLocked(order, workspaces); err != nil { return }
-	m.workspaces[r.ID] = r
-	m.order = order
+func (m *Manager) commitLocked(order []string, workspaces map[string]*Workspace) error {
+	oldNext := m.nextOrder
+	oldOrders := make(map[*Workspace]int)
+	for id, ws := range workspaces {
+		if previous := m.workspaces[id]; previous == nil {
+			oldOrders[ws] = ws.order
+			ws.order = m.nextOrder
+			m.nextOrder++
+		}
+	}
+	ids := make(map[string]bool, len(workspaces))
+	for id := range workspaces { ids[id] = true }
+	previous := m.unavailable
+	kept := make([]persistedWorkspace, 0, len(m.unavailable))
+	for _, entry := range m.unavailable {
+		ws := workspaces[entry.ID]
+		if ws == nil || ws.Root() == "" { kept = append(kept, entry) }
+	}
+	m.unavailable = kept
+	if err := m.persistLocked(order, workspaces); err != nil {
+		m.unavailable = previous
+		m.nextOrder = oldNext
+		for ws, old := range oldOrders { ws.order = old }
+		return err
+	}
+	m.workspaces, m.order = workspaces, order
+	return nil
 }
 
 // Register adopts an existing folder.Manager as a workspace. Used to seed the
 // default workspace from the boot workspace so the solo-user case works with no setup.
 func (m *Manager) Register(name string, ws *folder.Manager) *Workspace {
+	r, err := m.RegisterWithError(name, ws)
+	if err != nil { log.Printf("workspace registration: %v", err) }
+	return r
+}
+
+// RegisterWithError adopts a folder manager and reports durable registry errors.
+func (m *Manager) RegisterWithError(name string, ws *folder.Manager) (*Workspace, error) {
 	if name == "" {
 		name = filepath.Base(ws.Current())
 	}
 	r := &Workspace{ID: "default", Name: name, ws: ws, frameAncestors: m.frameAncestors}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if r.Root() == "" && m.workspaces[r.ID] == nil {
+		// Keep an unavailable persisted default intact when no launch folder was
+		// supplied. This empty in-memory fallback is omitted from disk.
+		for _, entry := range m.unavailable {
+			if entry.ID == r.ID {
+				r.order = m.nextOrder
+				m.nextOrder++
+				m.workspaces[r.ID] = r
+				m.order = append(m.order, r.ID)
+				return r, nil
+			}
+		}
+	}
 	if existing := m.workspaces[r.ID]; existing != nil {
-		if existing.Root() == r.Root() { return existing }
+		if existing.Root() == r.Root() || r.Root() == "" { return existing, nil }
+		r.order = existing.order
 		copyMap := make(map[string]*Workspace, len(m.workspaces))
 		for id, current := range m.workspaces { copyMap[id] = current }
 		copyMap[r.ID] = r
-		if err := m.persistLocked(m.order, copyMap); err == nil { m.workspaces[r.ID] = r }
-		return r
+		if err := m.commitLocked(m.order, copyMap); err != nil { return nil, err }
+		return r, nil
 	}
-	for _, current := range m.workspaces { if current.Root() == r.Root() { return current } }
+	for _, current := range m.workspaces { if current.Root() == r.Root() { return current, nil } }
 	copyMap := make(map[string]*Workspace, len(m.workspaces)+1)
 	for id, current := range m.workspaces { copyMap[id] = current }
 	copyMap[r.ID] = r
 	order := append(append([]string(nil), m.order...), r.ID)
-	if err := m.persistLocked(order, copyMap); err != nil { return nil }
-	m.workspaces[r.ID] = r
-	m.order = order
-	return r
+	if err := m.commitLocked(order, copyMap); err != nil { return nil, err }
+	return r, nil
 }
 
 // Create opens a new workspace rooted at the given path. The path is expanded (~),
@@ -444,8 +508,7 @@ func (m *Manager) Create(name, root string) (*Workspace, error) {
 	for _, current := range m.workspaces { if current.Root() == abs { return nil, fmt.Errorf("workspace already registered") } }
 	copyMap := make(map[string]*Workspace, len(m.workspaces)+1); for id, current := range m.workspaces { copyMap[id] = current }; copyMap[r.ID] = r
 	order := append(append([]string(nil), m.order...), r.ID)
-	if err := m.persistLocked(order, copyMap); err != nil { return nil, err }
-	m.workspaces[r.ID] = r; m.order = order
+	if err := m.commitLocked(order, copyMap); err != nil { return nil, err }
 	return r, nil
 }
 
@@ -472,28 +535,25 @@ func (m *Manager) List() []*Workspace {
 
 // Close removes a workspace from the manager and tears down its long-lived
 // subsystems (currently the filewatcher; terminal/lsp join as they are scoped).
-func (m *Manager) Close(id string) bool {
+func (m *Manager) Close(id string) bool { return m.CloseWithError(id) == nil }
+
+// CloseWithError distinguishes a missing workspace from a persistence failure.
+func (m *Manager) CloseWithError(id string) error {
 	m.mu.Lock()
 	r, ok := m.workspaces[id]
 	if !ok {
 		m.mu.Unlock()
-		return false
+		return ErrWorkspaceNotFound
 	}
 	workspaces := make(map[string]*Workspace, len(m.workspaces)-1)
 	for wid, ws := range m.workspaces { if wid != id { workspaces[wid] = ws } }
 	order := make([]string, 0, len(m.order)-1)
-	for i, oid := range m.order {
-		if oid == id {
-			order = append(order, m.order[:i]...); order = append(order, m.order[i+1:]...); break
-		}
-	}
-	if len(order) == 0 && len(workspaces) > 0 { order = append(order, m.order...) }
-	if err := m.persistLocked(order, workspaces); err != nil { m.mu.Unlock(); return false }
-	delete(m.workspaces, id); m.order = order
+	for _, oid := range m.order { if oid != id { order = append(order, oid) } }
+	if err := m.commitLocked(order, workspaces); err != nil { m.mu.Unlock(); return err }
 	m.mu.Unlock()
 
 	// Tear down outside the manager lock so subsystem shutdown can't block other
 	// workspace operations.
 	r.shutdown()
-	return true
+	return nil
 }

@@ -3,6 +3,7 @@ package workspace
 import (
 	"encoding/json"
 	"net/http"
+	"errors"
 )
 
 // dto is the JSON shape returned for a workspace.
@@ -82,7 +83,11 @@ func (m *Manager) HandleGet(w http.ResponseWriter, r *http.Request) {
 // HandleClose serves DELETE /api/workspaces/{id}.
 func (m *Manager) HandleClose(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !m.Close(id) {
+	if err := m.CloseWithError(id); err != nil {
+		if !errors.Is(err, ErrWorkspaceNotFound) {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist workspace registry"})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "workspace not found"})
 		return
 	}

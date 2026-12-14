@@ -29,6 +29,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"wede/backend/internal/procutil"
 	"wede/backend/internal/trust"
 )
 
@@ -109,6 +110,7 @@ type Handler struct {
 	upgrader websocket.Upgrader
 	mu sync.Mutex
 	sessions map[*dapSession]struct{}
+	closed bool
 }
 
 type dapSession struct { cmd *exec.Cmd; conn *websocket.Conn; done chan struct{} }
@@ -130,7 +132,8 @@ func New(ws WorkspaceProvider, allowedOrigins string) *Handler {
 func (h *Handler) Close() {
 	h.mu.Lock()
 	sessions := make([]*dapSession, 0, len(h.sessions))
-	for s := range h.sessions { sessions = append(sessions, s); _ = s.conn.Close(); if s.cmd.Process != nil { _ = s.cmd.Process.Kill() } }
+	h.closed = true
+	for s := range h.sessions { sessions = append(sessions, s); _ = s.conn.Close() }
 	h.mu.Unlock()
 	for _, s := range sessions { <-s.done }
 }
@@ -197,6 +200,7 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cmd := exec.Command(binPath, a.args...)
+	procutil.Configure(cmd)
 	if root != "" {
 		cmd.Dir = root
 	}
@@ -210,12 +214,16 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 		sendOutput(conn, "wede: failed to open adapter stdout")
 		return
 	}
+	h.mu.Lock()
+	if h.closed { h.mu.Unlock(); _ = conn.Close(); return }
 	if err := cmd.Start(); err != nil {
+		h.mu.Unlock()
 		sendOutput(conn, fmt.Sprintf("wede: failed to start debug adapter: %v", err))
 		return
 	}
 	session := &dapSession{cmd: cmd, conn: conn, done: make(chan struct{})}
-	h.mu.Lock(); h.sessions[session] = struct{}{}; h.mu.Unlock()
+	h.sessions[session] = struct{}{}
+	h.mu.Unlock()
 	log.Printf("[dap] session started: lang=%s adapter=%s root=%s", lang, a.bin, root)
 	stdout := bufio.NewReader(stdoutPipe)
 
@@ -256,10 +264,9 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 
 cleanup:
 	stdin.Close()
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+	if err := procutil.KillSession(cmd); err != nil { log.Printf("[dap] process cleanup: %v", err) }
 	_ = cmd.Wait()
+	<-done
 	h.mu.Lock(); delete(h.sessions, session); h.mu.Unlock()
 	close(session.done)
 	log.Printf("[dap] session ended: lang=%s", lang)
