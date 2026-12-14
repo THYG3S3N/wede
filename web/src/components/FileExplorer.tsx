@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo, type ComponentType, 
 import {
   ChevronRight, ChevronDown, File, Folder, FolderOpen,
   FilePlus, FolderPlus, RefreshCw, Copy, Clipboard, Trash2, Pencil, FolderPlus as AddRoot, X as XIcon, TerminalSquare,
+  Upload, Download,
 } from 'lucide-react'
 import { makeWsFetch } from '../lib/wsScope'
 import { fileKey } from '../lib/fileKey'
@@ -210,13 +211,15 @@ interface TreeNodeProps {
   focusedDir: string
   onOpenTerminal?: (wsId: string, path: string) => void
   onDropPath: (event: DragEvent, targetDir: string) => void
+  onUpload: (targetDir: string) => void
+  onDownload: (path: string) => void
 }
 
 /* ── Tree node ── */
 function TreeNode({
   entry, depth, rootId, onSelect, onToggle, expanded, childrenByPath, onLoadChildren,
   selectedPath, gitMap, presenceMap, clipboard, setClipboard,
-  onPaste, onDelete, onRename, onFocusDir, onFocusEntry, focusedDir, onOpenTerminal, onDropPath,
+  onPaste, onDelete, onRename, onFocusDir, onFocusEntry, focusedDir, onOpenTerminal, onDropPath, onUpload, onDownload,
 }: TreeNodeProps) {
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null)
   const isOpen     = expanded.has(entry.path)
@@ -252,11 +255,15 @@ function TreeNode({
   const contextItems = [
     ...(entry.isDir ? [] : [
       { label: 'Open', icon: File, action: () => onSelect(entry) },
+      { label: 'Download', icon: Download, action: () => onDownload(entry.path) },
     ]),
     // Copy available for both files and directories (directories use recursive backend copy).
     { label: 'Cut', icon: Clipboard, action: () => setClipboard({ path: entry.path, op: 'cut', isDir: entry.isDir }) },
     { label: 'Copy', icon: Copy, action: () => setClipboard({ path: entry.path, op: 'copy', isDir: entry.isDir }) },
-    ...(entry.isDir ? [{ label: 'Paste', icon: Clipboard, action: () => onPaste(entry.path) }] : []),
+    ...(entry.isDir ? [
+      { label: 'Paste', icon: Clipboard, action: () => onPaste(entry.path) },
+      { label: 'Upload', icon: Upload, action: () => onUpload(entry.path) },
+    ] : []),
     ...(entry.isDir && onOpenTerminal ? [{ label: 'Open in Integrated Terminal', icon: TerminalSquare, action: () => onOpenTerminal(rootId, entry.path) }] : []),
     { separator: true },
     { label: 'Rename', icon: Pencil, action: () => onRename(entry.path) },
@@ -355,6 +362,8 @@ function TreeNode({
               focusedDir={focusedDir}
               onOpenTerminal={onOpenTerminal}
               onDropPath={onDropPath}
+              onUpload={onUpload}
+              onDownload={onDownload}
             />
           ))}
         </div>
@@ -445,6 +454,10 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [focusedDir, setFocusedDir] = useState('')
   const [focusedEntry, setFocusedEntry] = useState('')
+  const [uploadStatus, setUploadStatus] = useState('')
+  const [rootContext, setRootContext] = useState<{ x: number; y: number } | null>(null)
+  const uploadInputRef = useRef<HTMLInputElement>(null)
+  const uploadTargetRef = useRef('')
   const treeRef = useRef<HTMLDivElement>(null)
   const refreshRequest = useRef(0)
 
@@ -606,6 +619,63 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
     }
   }
 
+  const chooseUploadTarget = (targetDir: string) => {
+    uploadTargetRef.current = targetDir
+    if (uploadInputRef.current) {
+      uploadInputRef.current.value = ''
+      uploadInputRef.current.click()
+    }
+  }
+
+  const uploadSelectedFiles = async (selected: FileList | null) => {
+    if (!selected?.length) return
+    const filesToUpload = Array.from(selected)
+    const targetDir = uploadTargetRef.current
+    const maxFileSize = 100 * 1024 * 1024
+    let uploaded = 0
+    const errors: string[] = []
+    for (let i = 0; i < filesToUpload.length; i++) {
+      const file = filesToUpload[i]
+      setUploadStatus(`Uploading ${i + 1}/${filesToUpload.length}: ${file.name}`)
+      if (file.size > maxFileSize) {
+        errors.push(`${file.name}: exceeds the 100 MiB limit`)
+        continue
+      }
+      try {
+        const form = new FormData()
+        form.append('path', targetDir)
+        form.append('file', file, file.name)
+        const res = await wsFetch('/api/files/upload', { method: 'POST', body: form })
+        await ensureMutationOk(res)
+        uploaded++
+      } catch (error) {
+        errors.push(`${file.name}: ${error instanceof Error ? error.message : 'upload failed'}`)
+      }
+    }
+    if (uploaded > 0) void refreshTree()
+    setUploadStatus(errors.length
+      ? `${uploaded} uploaded; ${errors.length} failed: ${errors.join(' | ')}`
+      : `Uploaded ${uploaded} file${uploaded === 1 ? '' : 's'}`)
+  }
+
+  const downloadFile = async (path: string) => {
+    try {
+      const res = await wsFetch(`/api/files/download?path=${encodeURIComponent(path)}`)
+      await ensureMutationOk(res)
+      const blob = await res.blob()
+      const objectUrl = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = path.split('/').pop() || 'download'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+    } catch (error) {
+      alert(`Failed to download: ${error instanceof Error ? error.message : 'check your connection and try again.'}`)
+    }
+  }
+
   const handleDropPath = (event: DragEvent, targetDir: string) => {
     let dragged: DragEntry
     try { dragged = JSON.parse(event.dataTransfer.getData('text/plain')) as DragEntry } catch { return }
@@ -711,6 +781,13 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
 
   return (
     <div className="border-b border-border/40 last:border-b-0" onMouseDownCapture={onFocus}>
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(event) => { void uploadSelectedFiles(event.target.files) }}
+      />
       {/* Root header — only shown when multiple roots are open (VS Code parity). */}
       {showHeader && (
         <div className={`group flex items-center min-h-[36px] px-2.5 sticky top-0 z-10 cursor-pointer select-none ${active ? 'bg-accent/10' : 'bg-bg-secondary hover:bg-bg-hover/60'}`}
@@ -739,6 +816,11 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
               onBlur={() => { setShowNew(null); setNewName('') }}
             />
           )}
+          {uploadStatus && (
+            <div className="px-3 py-1.5 text-[11px] text-text-secondary break-words" role="status" aria-live="polite">
+              {uploadStatus}
+            </div>
+          )}
           {renaming && (
             <InlineInput
               placeholder="new name"
@@ -756,6 +838,7 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
               className="mx-1 mb-0.5 flex h-[24px] items-center gap-1.5 rounded px-2 text-[11px] text-text-muted hover:bg-bg-hover"
               onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move' }}
               onDrop={(event) => { event.preventDefault(); handleDropPath(event, '') }}
+              onContextMenu={(event) => { event.preventDefault(); setRootContext({ x: event.clientX, y: event.clientY }) }}
               onClick={() => { setFocusedDir(''); setFocusedEntry(''); treeRef.current?.focus() }}
             >
               <Folder className="h-3.5 w-3.5 text-yellow/70" /> Project root
@@ -771,12 +854,20 @@ function RootSection({ ws, active, authFetch, onFileSelect, selectedPath, roster
                 focusedDir={focusedDir}
                 onOpenTerminal={onOpenTerminal}
                 onDropPath={handleDropPath}
+                onUpload={chooseUploadTarget}
+                onDownload={(path) => { void downloadFile(path) }}
               />
             ))}
             {files.length === 0 && (
               <div className="px-3 py-1.5 text-[11px] text-text-muted italic">empty</div>
             )}
           </div>
+          {rootContext && <ContextMenu
+            x={rootContext.x}
+            y={rootContext.y}
+            items={[{ label: 'Upload', icon: Upload, action: () => chooseUploadTarget('') }]}
+            onClose={() => setRootContext(null)}
+          />}
         </>
       )}
 
