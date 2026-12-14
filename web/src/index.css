@@ -322,13 +322,29 @@ body {
 }
 
 .resize-handle-v {
-  height: 1px;
+  height: 10px;
   cursor: row-resize;
-  background: var(--c-border);
+  position: relative;
+  flex-shrink: 0;
+  background: transparent;
   transition: background 0.15s;
+}
+.resize-handle-v::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 4px;
+  height: 1px;
+  background: var(--c-border);
+  pointer-events: none;
 }
 .resize-handle-v:hover,
 .resize-handle-v:active {
+  background: color-mix(in srgb, var(--c-accent) 12%, transparent);
+}
+.resize-handle-v:hover::before,
+.resize-handle-v:active::before {
   background: var(--c-accent);
 }
 

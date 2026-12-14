@@ -20,8 +20,8 @@ import type { AuthFetch, Tab } from '../types'
 // Map file extensions → LSP language name (must match backend knownServers).
 const EXT_TO_LANG: Record<string, string> = {
   go: 'go',
-  js: 'javascript', jsx: 'javascript', cjs: 'javascript', mjs: 'javascript',
-  ts: 'typescript', tsx: 'typescript',
+  js: 'javascript', jsx: 'javascriptreact', cjs: 'javascript', mjs: 'javascript',
+  ts: 'typescript', tsx: 'typescriptreact',
   py: 'python', pyw: 'python',
   rs: 'rust',
 }

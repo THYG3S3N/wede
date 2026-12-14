@@ -1,5 +1,7 @@
 # Handoff
 
+LSP language IDs now use `typescriptreact` for `.tsx` and `javascriptreact` for `.jsx`; server selection, extension mapping, WebSocket, URI and workspace behavior remain unchanged. The docked terminal resize handle now has a 10 px grab area with a centered 1 px divider, row-resize cursor, and subtle accent hover. `handleMouseDown('terminal')` is unchanged. No build, lint, tests, commit, or push were run.
+
 Implemented “Open in Integrated Terminal” in the file explorer context menu and passed the workspace ID and relative directory path through every tree level. Viewers do not see the action, and the callback retains the existing viewer role check. The IDE resolves the selected workspace root, rejects control characters, safely quotes POSIX single-quoted paths, creates a named terminal and reuses the existing desktop and mobile terminal focus behavior. Terminal session reconciliation now runs once for each workspace ID.
 
 `useTerminals.ts` remains unchanged: its existing `addTerminal(name, initial)` is used to create the folder terminal and select it. `addTerminal` sets the new id as `activeId`; `TerminalPanel` renders the active terminal and focuses its terminal ref, so the existing terminal view gives the new terminal focus.
