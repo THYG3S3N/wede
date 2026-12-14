@@ -37,6 +37,11 @@ const treeMaxFiles = 10000
 
 const maxUploadSize int64 = 100 * 1024 * 1024
 
+var (
+	errNotRegularFile      = errors.New("path is not a regular file")
+	errCannotCopySpecial   = errors.New("cannot copy special files")
+)
+
 // Tree returns a flat, sorted list of file paths (relative to the workspace root,
 // slash-separated) for the Quick Open finder. Directory noise (.git, node_modules,
 // hidden dirs, …) is skipped and the count is capped to stay responsive on large
@@ -441,11 +446,53 @@ func (h *Handler) Write(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dir := filepath.Dir(full)
-	os.MkdirAll(dir, 0755)
-
-	if err := os.WriteFile(full, []byte(body.Content), 0644); err != nil {
+	info, err := os.Stat(full)
+	if errors.Is(err, os.ErrNotExist) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "file not found"})
+		return
+	}
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	if !info.Mode().IsRegular() {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "path is not a regular file"})
+		return
+	}
+	f, err := os.OpenFile(full, os.O_WRONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "file not found"})
+		return
+	}
+	if err == nil {
+		var current os.FileInfo
+		current, err = f.Stat()
+		if err == nil && !current.Mode().IsRegular() {
+			err = errNotRegularFile
+		}
+		if err == nil {
+			err = f.Truncate(0)
+		}
+		if err == nil {
+			_, err = io.Copy(f, strings.NewReader(body.Content))
+		}
+		closeErr := f.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			w.WriteHeader(http.StatusNotFound)
+		} else if errors.Is(err, errNotRegularFile) {
+			w.WriteHeader(http.StatusBadRequest)
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
@@ -476,17 +523,31 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var err error
+	parent := filepath.Dir(full)
+	parentInfo, err := os.Stat(parent)
+	if errors.Is(err, os.ErrNotExist) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "destination directory not found"})
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	if !parentInfo.IsDir() {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "destination parent is not a directory"})
+		return
+	}
+
 	if body.IsDir {
-		err = os.MkdirAll(full, 0755)
+		err = os.Mkdir(full, 0755)
 	} else {
-		dir := filepath.Dir(full)
-		if err = os.MkdirAll(dir, 0755); err == nil {
-			var file *os.File
-			file, err = os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-			if err == nil {
-				err = file.Close()
-			}
+		var file *os.File
+		file, err = os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			err = file.Close()
 		}
 	}
 
@@ -584,6 +645,8 @@ func (h *Handler) Copy(w http.ResponseWriter, r *http.Request) {
 	if err := copyRecursive(srcFull, dstFull, srcInfo); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			w.WriteHeader(http.StatusConflict)
+		} else if errors.Is(err, errCannotCopySpecial) {
+			w.WriteHeader(http.StatusBadRequest)
 		} else {
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -607,6 +670,12 @@ func copyRecursive(src, dst string, srcInfo os.FileInfo) error {
 		if err := os.Mkdir(dst, srcInfo.Mode()); err != nil {
 			return err
 		}
+		complete := false
+		defer func() {
+			if !complete {
+				_ = os.RemoveAll(dst)
+			}
+		}()
 		entries, err := os.ReadDir(src)
 		if err != nil {
 			return err
@@ -622,7 +691,11 @@ func copyRecursive(src, dst string, srcInfo os.FileInfo) error {
 				return err
 			}
 		}
+		complete = true
 		return nil
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return errCannotCopySpecial
 	}
 	// Regular file
 	data, err := os.ReadFile(src)
@@ -633,11 +706,21 @@ func copyRecursive(src, dst string, srcInfo os.FileInfo) error {
 	if err != nil {
 		return err
 	}
+	complete := false
+	defer func() {
+		if !complete {
+			_ = os.Remove(dst)
+		}
+	}()
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	complete = true
+	return nil
 }
 
 func (h *Handler) Rename(w http.ResponseWriter, r *http.Request) {
@@ -690,13 +773,24 @@ func (h *Handler) Rename(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dir := filepath.Dir(newFull)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	dirInfo, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"error": "destination directory not found"})
+		return
+	}
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
+	if !dirInfo.IsDir() {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "destination parent is not a directory"})
+		return
+	}
 
-	if err := os.Rename(oldFull, newFull); err != nil {
+	if err := renameNoReplace(oldFull, newFull); err != nil {
 		if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTEMPTY) {
 			w.WriteHeader(http.StatusConflict)
 		} else {
