@@ -8,6 +8,9 @@ export default defineConfig({
     tailwindcss(),
   ],
   server: {
+    allowedHosts: [
+      'dev3005.home.thyg3s3n.app',
+    ],
     proxy: {
       '/api': {
         target: 'http://localhost:9090',
