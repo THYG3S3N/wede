@@ -2,7 +2,7 @@ import { useState, useCallback, useRef, useEffect, type ReactNode } from 'react'
 import {
   Files, GitBranch, TerminalSquare, LogOut, Save, FolderOpen,
   Globe, Settings as SettingsIcon, Moon, Sun, ChevronLeft, Search as SearchIcon,
-  Share2, MessageSquare, Webhook, PanelLeft, ListChecks, Bug,
+  Share2, MessageSquare, Webhook, PanelLeft, ListChecks, Bug, Sparkles,
   type LucideIcon,
 } from 'lucide-react'
 import { useMobile } from '../hooks/useMobile'
@@ -40,6 +40,7 @@ import FloatingTerminals from './FloatingTerminals'
 import RemoteCursors from './RemoteCursors'
 import TasksPanel from './TasksPanel'
 import DebugPanel from './DebugPanel'
+import CopilotPanel from './CopilotPanel'
 import { useTerminals } from '../hooks/useTerminals'
 import { useDap } from '../hooks/useDap'
 import { workspaceUrl } from '../api'
@@ -88,7 +89,7 @@ interface FileReadResponse {
 
 export default function IDE({ token, authFetch, onLogout, workspace, recents, onWorkspaceChange, workspacesApi, workspaceId, username, onUsernameChange, role }: IDEProps) {
   const isMobile = useMobile()
-  const { isDark, toggle: toggleTheme } = useTheme()
+  const { isDark, toggle: toggleTheme, terminalTheme } = useTheme()
 
   const [tabs, setTabs] = useState<Tab[]>(() => {
     try {
@@ -263,6 +264,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
   const [showSidebar, setShowSidebar] = useState(true)
   const [sidebarTab, setSidebarTab] = useState('files')
   const [showSettings, setShowSettings] = useState(false)
+  const [showCopilot, setShowCopilot] = useState(false)
 
   type MobilePanel = 'files' | 'code' | 'terminal' | 'git' | 'settings'
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>('files')
@@ -346,12 +348,13 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
 
   const [sidebarWidth, setSidebarWidth] = useState(260)
   const [settingsWidth, setSettingsWidth] = useState(320)
+  const [copilotWidth, setCopilotWidth] = useState(420)
   const [terminalKey, setTerminalKey] = useState(0)
 
   // Status bar info
   const [cursor, setCursor] = useState({ line: 1, col: 1 })
 
-  const resizingRef = useRef<{ type: 'sidebar' | 'terminal' | 'settings', startX: number, startY: number } | null>(null)
+  const resizingRef = useRef<{ type: 'sidebar' | 'terminal' | 'settings' | 'copilot', startX: number, startY: number } | null>(null)
   const folderName = workspace?.split('/').pop() || 'wede'
 
   // Persist open tabs to localStorage (rel + workspaceId let multi-root tabs be
@@ -874,7 +877,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
     else { setSidebarTab(tab); setShowSidebar(true) }
   }
 
-  const handleMouseDown = (type: 'sidebar' | 'terminal' | 'settings') => (e: React.MouseEvent) => {
+  const handleMouseDown = (type: 'sidebar' | 'terminal' | 'settings' | 'copilot') => (e: React.MouseEvent) => {
     e.preventDefault()
     resizingRef.current = { type, startX: e.clientX, startY: e.clientY }
     const handleMouseMove = (e: MouseEvent) => {
@@ -888,6 +891,9 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         resizingRef.current.startY = e.clientY
       } else if (type === 'settings') {
         setSettingsWidth((w) => Math.max(200, Math.min(500, w + (startX - e.clientX))))
+        resizingRef.current.startX = e.clientX
+      } else if (type === 'copilot') {
+        setCopilotWidth((w) => Math.max(280, Math.min(700, w + (startX - e.clientX))))
         resizingRef.current.startX = e.clientX
       }
     }
@@ -1439,7 +1445,7 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
                       <Share2 className="w-3.5 h-3.5" /> Share / Invite
                     </button>
                   )}
-                  <button onClick={() => { setShowSettings(true); setShowUserMenu(false) }}
+                  <button onClick={() => { setShowSettings(true); setShowCopilot(false); setShowUserMenu(false) }}
                     className="w-full flex items-center gap-2 px-3 py-2 text-[12px] text-text-secondary hover:text-text-primary hover:bg-bg-hover transition-colors">
                     <SettingsIcon className="w-3.5 h-3.5" /> Settings
                   </button>
@@ -1514,6 +1520,17 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
               onClick={toggleTerminal}
             />
           )}
+          {role !== 'viewer' && (
+            <ActivityBtn
+              icon={Sparkles}
+              title="GitHub Copilot"
+              active={showCopilot}
+              onClick={() => {
+                setShowCopilot((open) => !open)
+                setShowSettings(false)
+              }}
+            />
+          )}
         </div>
 
         {/* Sidebar */}
@@ -1581,6 +1598,21 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         </div>
 
         {/* Right panel: settings */}
+        {showCopilot && role !== 'viewer' && (
+          <>
+            <div className="resize-handle-h shrink-0" onMouseDown={handleMouseDown('copilot')} />
+            <div style={{ width: copilotWidth }} className="shrink-0 border-l border-border bg-bg-secondary">
+              <CopilotPanel
+                key={`copilot-${workspaceId || 'none'}`}
+                token={token}
+                workspaceId={workspaceId}
+                workspace={workspace}
+                terminalTheme={terminalTheme}
+                onClose={() => setShowCopilot(false)}
+              />
+            </div>
+          </>
+        )}
         {showSettings && (
           <>
             <div className="resize-handle-h shrink-0" onMouseDown={handleMouseDown('settings')} />
@@ -1616,7 +1648,10 @@ export default function IDE({ token, authFetch, onLogout, workspace, recents, on
         onNewFolder={() => { toggleSidebarTab('files'); explorerActionsRef.current?.newFolder() }}
         onOpenFolder={() => setShowFolderPicker(true)}
         onToggleTerminal={() => role !== 'viewer' && toggleTerminal()}
-        onOpenSettings={() => setShowSettings((v) => !v)}
+        onOpenSettings={() => {
+          setShowSettings((v) => !v)
+          setShowCopilot(false)
+        }}
         onFocusExplorer={() => toggleSidebarTab('files')}
         onFocusGit={() => toggleSidebarTab('git')}
         onOpenBrowser={() => openBrowser()}
